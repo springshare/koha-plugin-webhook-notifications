@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Security
+- The two API routes that update a queued notice (`/api/v1/contrib/webhook_notifications/message/{message_id}/status` and `/content`) now require a logged in API user with the "Define notices" (`tools` / `edit_notices`) permission. Until now anyone who could reach the API could change the status, subject and content of any notice in the message queue without logging in.
+
 ## [1.0.8] - 2026-07-13
 ### Added
 - Payloads over 3MB are gzip-compressed and sent as `application/octet-stream`, so
