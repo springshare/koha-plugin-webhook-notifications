@@ -34,6 +34,7 @@ BEGIN {
 use File::Temp qw( tempdir );
 
 use C4::Context;
+use Koha::CirculationRules;
 use Koha::Database;
 use Koha::Notice::Messages;
 use Koha::Patrons;
@@ -62,8 +63,25 @@ subtest 'skip_odue_if_other_if_sms_or_email drops only phone overdues for patron
     $plugin_mock->mock( get_oauth_token => sub { 'token' } );
     $plugin_mock->mock( send_to_webhook => sub { $webhook_posts++; return { success => 1, status_line => '200 OK' } } );
 
-    # Only the first overdue letter is set, as on most sites
-    $builder->build( { source => 'Overduerule', value => { letter1 => 'WHODUE', letter2 => undef, letter3 => undef } } );
+    # The skip only applies to letter codes found in the overdue rules, which live in circulation_rules since Koha 26.06
+    if ( C4::Context->preference('Version') >= 26.0600022 ) {
+        $builder->build_object(
+            {
+                class => 'Koha::CirculationRules',
+                value => {
+                    branchcode   => undef,
+                    categorycode => undef,
+                    itemtype     => undef,
+                    rule_name    => 'overdue_1_notice',
+                    rule_value   => 'WHODUE',
+                },
+            }
+        );
+    } else {
+
+        # Only the first overdue letter is set, as on most sites
+        $builder->build( { source => 'Overduerule', value => { letter1 => 'WHODUE', letter2 => undef, letter3 => undef } } );
+    }
 
     my $with_email = $builder->build_object(
         {
