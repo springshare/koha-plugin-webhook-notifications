@@ -78,3 +78,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Configurable payload format (full enriched data or minimal IDs only).
 - Optional `customer-id` header support.
+
+[Unreleased]: https://github.com/springshare/koha-plugin-webhook-notifications/compare/v1.0.9...HEAD
