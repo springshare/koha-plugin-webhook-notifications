@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Fixed
+- The "Do not call patrons for overdues if they have a valid SMS alert number or email address" option now only skips overdue phone notices. It skipped every phone notice for those patrons, so they were not called about holds or anything else either.
+- Overdue letter codes are now read from the circulation rules on Koha 26.06 and later, where Bug 10190 removed the overduerules table. Until now the plugin died on every run there.
+
+### Security
+- The two API routes that update a queued notice (`/api/v1/contrib/webhook_notifications/message/{message_id}/status` and `/content`) now require a logged in API user with the "Define notices" (`tools` / `edit_notices`) permission. Until now anyone who could reach the API could change the status, subject and content of any notice in the message queue without logging in.
+
 ## [1.0.8] - 2026-07-13
 ### Added
 - Payloads over 3MB are gzip-compressed and sent as `application/octet-stream`, so
@@ -70,3 +78,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Configurable payload format (full enriched data or minimal IDs only).
 - Optional `customer-id` header support.
+
+[Unreleased]: https://github.com/springshare/koha-plugin-webhook-notifications/compare/v1.0.9...HEAD
