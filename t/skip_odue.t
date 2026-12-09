@@ -46,7 +46,7 @@ my $schema  = Koha::Database->new->schema;
 my $builder = t::lib::TestBuilder->new;
 
 subtest 'skip_odue_if_other_if_sms_or_email drops only phone overdues for patrons with an email or sms number' => sub {
-    plan tests => 4;
+    plan tests => 5;
     $schema->storage->txn_begin;
 
     my $plugin = Koha::Plugin::Com::ByWaterSolutions::WebhookNotifications->new( { enable_plugins => 1 } );
@@ -99,6 +99,10 @@ subtest 'skip_odue_if_other_if_sms_or_email drops only phone overdues for patron
 
     $_->discard_changes for @messages;
     is( $messages[0]->status, 'deleted', 'overdue for the patron with an email address is skipped' );
+    like(
+        $messages[0]->failure_code, qr/overdue phone notice skipped/,
+        'skipped message records why it was skipped'
+    );
     is( $messages[1]->status, 'sent',    'overdue for the phone-only patron is sent' );
     is( $messages[2]->status, 'sent',    'notice that is not an overdue is sent to the patron with an email address' );
     is( $webhook_posts,       2,         'only the unskipped messages are posted to the webhook' );

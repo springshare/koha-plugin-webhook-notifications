@@ -919,7 +919,7 @@ sub before_send_messages {
 
                             if ($skip) {
                                 $m->status('deleted');
-                                $m->failure_code('Patron already received a notification via another channel.');
+                                $m->failure_code('Patron has an email address or sms number, overdue phone notice skipped.');
                                 $m->update();
                                 next;
                             }
