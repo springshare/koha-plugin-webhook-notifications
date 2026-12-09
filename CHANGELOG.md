@@ -5,6 +5,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Fixed
+- The "Do not call patrons for overdues if they have a valid SMS alert number or email address" option now only skips overdue phone notices. It skipped every phone notice for those patrons, so they were not called about holds or anything else either.
+
 ### Security
 - The two API routes that update a queued notice (`/api/v1/contrib/webhook_notifications/message/{message_id}/status` and `/content`) now require a logged in API user with the "Define notices" (`tools` / `edit_notices`) permission. Until now anyone who could reach the API could change the status, subject and content of any notice in the message queue without logging in.
 

@@ -667,7 +667,7 @@ sub before_send_messages {
     my $letter1 = $dbh->selectcol_arrayref(q{SELECT DISTINCT(letter1) FROM overduerules});
     my $letter2 = $dbh->selectcol_arrayref(q{SELECT DISTINCT(letter2) FROM overduerules});
     my $letter3 = $dbh->selectcol_arrayref(q{SELECT DISTINCT(letter3) FROM overduerules});
-    my @odue_letter_codes = (@$letter1, @$letter2, @$letter3);
+    my @odue_letter_codes = grep { defined } (@$letter1, @$letter2, @$letter3);
 
     # Get OAuth token once for this batch
     my $oauth_token;
@@ -914,7 +914,7 @@ sub before_send_messages {
                         };
 
                         # If enabled, skip sending if this is an overdue notice *and* the patron has an sms number or email address
-                        if ($m->message_transport_type eq 'phone' && $skip_odue_if_other_if_sms_or_email && any { $m->{letter_code} eq $_ } @odue_letter_codes) {
+                        if ($m->message_transport_type eq 'phone' && $skip_odue_if_other_if_sms_or_email && any { $m->letter_code eq $_ } @odue_letter_codes) {
                             my $skip = $patron->notice_email_address || $patron->smsalertnumber;
 
                             if ($skip) {
