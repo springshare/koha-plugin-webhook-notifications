@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.10] - 2026-12-10
+### Changed
+- Minimum Koha version of the kpz is pinned to 25.05.00.
+
+## [1.0.9] - 2026-08-05
+### Fixed
+- Multi-item CHECKIN notices send one entry per returned item, not only the first.
+
+### Added
+- `old_checkouts` plural header for CHECKIN templates.
+
 ## [1.0.8] - 2026-07-13
 ### Added
 - Payloads over 3MB are gzip-compressed and sent as `application/octet-stream`, so
