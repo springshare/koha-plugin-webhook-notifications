@@ -20,25 +20,25 @@ This plugin requires no special installation beyond the standard Koha plugin ins
 
 ## Configuration
 
-### Required Environment Variables
+### Credentials
 
-The following environment variables must be set for the plugin to function:
+Set the OAuth2 credentials in the plugin's configuration page. Both URLs must use `https://`. For backward compatibility they can also be set in `koha-conf.xml`; the configuration page then warns that they are in plain text, and saving it stores them encrypted.
 
-| Variable | Description |
+| koha-conf.xml setting | Description |
 |----------|-------------|
-| `WEBHOOK_AUTH_URL` | OAuth2 token endpoint (e.g., AWS Cognito) |
-| `WEBHOOK_CLIENT_ID` | OAuth2 client ID |
-| `WEBHOOK_CLIENT_SECRET` | OAuth2 client secret |
-| `WEBHOOK_NOTICE_URL` | Webhook endpoint URL for sending notices |
+| `webhook_auth_url` | OAuth2 token endpoint (e.g., AWS Cognito) |
+| `webhook_client_id` | OAuth2 client ID |
+| `webhook_client_secret` | OAuth2 client secret |
+| `webhook_notice_url` | Webhook endpoint URL for sending notices |
+| `webhook_customer_id` | Optional. Sent in the `customer-id` header (required by some APIs) |
 
-### Optional Environment Variables
+### Optional koha-conf.xml Settings
 
-| Variable | Description | Default |
+| Setting | Description | Default |
 |----------|-------------|---------|
-| `WEBHOOK_CUSTOMER_ID` | Customer ID sent in the `customer-id` header (required by some APIs) | Not set |
-| `WEBHOOK_ARCHIVE_PATH` | Directory to store copies of sent notifications | `/var/lib/koha/<instance>/webhook_notifications_archive` |
-| `WEBHOOK_TEST_MODE` | Set to `1` to generate JSON without sending or updating message status | Not set |
-| `WEBHOOK_VERBOSE` | Set to `1` for verbose logging output | Not set |
+| `webhook_archive_path` | Default directory for run logs and the ids of sent messages | `/var/lib/koha/<instance>/webhook_notifications_archive` |
+| `webhook_test_mode` | Set to `1` to generate JSON without sending or updating message status | Not set |
+| `webhook_verbose` | Set to `1` for verbose logging output | Not set |
 
 ### Plugin Configuration (Admin UI)
 
@@ -50,21 +50,24 @@ Additional settings are available in the Koha plugin configuration:
 
 ## Security
 
-OAuth2 credentials are securely stored in encrypted form using Koha's encryption system (AES-256). Credentials can be configured via the plugin's admin interface or through environment variables in `koha-conf.xml`. When configured via `koha-conf.xml`, credentials are automatically migrated to encrypted system preferences during plugin install or upgrade. Client secrets are masked for security in the admin interface.
+- Credentials are encrypted with Koha's encryption system (AES-256) in the `WebhookCredentials` system preference, which uninstalling the plugin removes. `koha-conf.xml` credentials are migrated to it on install and upgrade. The client secret is never sent back to the browser.
+- The configuration form posts with Koha's CSRF token. The token endpoint and webhook URLs must use `https://`; nothing is sent to an `http://` URL.
+- The archive directory holds run logs and the ids of sent messages. Its files are `0600`; the default directory, and any the plugin creates, are `0700`. Files older than 30 days are deleted.
+- Messages are claimed before sending (`status` `deleted`, `failure_code` `WEBHOOK_CLAIMED`) so Koha does not send the raw YAML itself. If the token request fails they are held as `WEBHOOK_RETRY` and sent by the next run; if a run dies, its claimed messages are retried after an hour.
 
 ## Authentication Flow
 
 The plugin uses OAuth2 client credentials flow:
 
-1. Plugin requests access token from `WEBHOOK_AUTH_URL` using client credentials
+1. Plugin requests an access token from the token endpoint using client credentials
 2. Token is used in `Authorization: Bearer <token>` header for notice requests
-3. Notices are POSTed to `WEBHOOK_NOTICE_URL` with optional `customer-id` header
+3. Notices are POSTed to the webhook endpoint with optional `customer-id` header
 
 ## Payload Formats
 
 ### Full Format (default)
 
-Sends complete enriched data including patron details, item information, bibliographic data, etc.
+Sends the related patron, checkout, hold, item, bibliographic and library rows, limited to the fields a notice needs (see `%PAYLOAD_FIELDS` in the plugin). Patron rows carry identity and contact fields only: no date of birth, address, notes or login data.
 
 ### Minimal Format
 
@@ -97,6 +100,7 @@ To send a message via webhook instead of having Koha process and send the notice
 | `checkout` | issues.issue_id (auto-imports patron, library, item, biblio, biblioitem) |
 | `checkouts` | Comma-delimited list of issues.issue_id |
 | `old_checkout` | old_issues.issue_id (for check-in notices) |
+| `old_checkouts` | Comma-delimited list of old_issues.issue_id |
 | `hold` | reserves.reserve_id |
 | `holds` | Comma-delimited list of reserves.reserve_id |
 | `old_hold` | old_reserves.reserve_id (for cancelled holds) |

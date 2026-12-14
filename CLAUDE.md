@@ -5,7 +5,7 @@ Koha plugin that posts notices from the message queue to a webhook. Fork of ByWa
 ## Layout
 - `Koha/Plugin/Com/ByWaterSolutions/WebhookNotifications.pm`: the plugin. `{VERSION}` and `{MINIMUM_VERSION}` are filled in at release.
 - `.../WebhookNotifications/API.pm` + `openapi.json`: inbound API routes.
-- `t/`: tests. They need a Koha instance (koha-testing-docker), so run them in CI.
+- `t/`: tests. They need a Koha instance (koha-testing-docker). Locally: `ktd --name webhooks --single-plugin <this repo> up -d` with `SYNC_REPO` pointing at a Koha clone of the matching branch, then in the container `cd /kohadevbox/plugins/<repo> && PERL5LIB=/kohadevbox/koha:/kohadevbox/koha/lib:.:/kohadevbox/koha/t/lib prove -r t/`. Restart Plack (`koha-plack --restart kohadev`) after editing the module before testing in the browser.
 
 ## Releasing
 Publish a GitHub release with a new `v1.0.x` tag. CI runs the tests against Koha main, stable and oldstable, then builds the kpz (minimum Koha version pinned to 25.05.00 in the workflow) and attaches it with CHANGELOG.md to the release. Update CHANGELOG.md before tagging.

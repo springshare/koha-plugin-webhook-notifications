@@ -1,5 +1,3 @@
-[% USE Dumper %]
-[% USE KohaDates %]
 [% INCLUDE 'doc-head-open.inc' %]
  <title>Koha: Webhook Notifications plugin: Configuration</title>
 [% INCLUDE 'doc-head-close.inc' %]
@@ -22,16 +20,39 @@
 	</ul>
     </div>
 
-    <form method="get">
-      <input type="hidden" name="class" value="[% CLASS %]"/>
-      <input type="hidden" name="method" value="[% METHOD %]"/>
-      <input type="hidden" name="save" value="1" />
+    [% IF error_message %]
+    <div class="alert alert-danger">[% error_message | html %]</div>
+    [% END %]
+
+    [% IF credentials_unreadable %]
+    <div class="alert alert-danger">
+        <strong>The stored credentials could not be decrypted.</strong> Check the encryption_key in koha-conf.xml, or enter the credentials again below.
+    </div>
+    [% END %]
+
+    [% IF credentials_in_koha_conf %]
+    <div class="alert alert-warning">
+        <strong>Credentials are stored in plain text in koha-conf.xml.</strong>
+        [% IF has_encrypted_credentials %]
+        The plugin uses its encrypted copy; remove the webhook_* entries from koha-conf.xml.
+        [% ELSE %]
+        Save this form to store them encrypted, then remove the webhook_* entries from koha-conf.xml.
+        [% END %]
+    </div>
+    [% END %]
+
+    <form method="post">
+      [% INCLUDE 'csrf-token.inc' %]
+      <input type="hidden" name="class" value="[% CLASS | html %]"/>
+      <input type="hidden" name="method" value="[% METHOD | html %]"/>
+      <input type="hidden" name="op" value="cud-save" />
 
       <fieldset>
         <legend>OAuth2 Credentials</legend>
-        [% IF has_oauth_credentials %]
+        [% IF credentials_unreadable %]
+        [% ELSIF has_oauth_credentials %]
         <div class="alert alert-success">
-            <strong>Credentials are configured</strong> via system preference. To update credentials, leave all fields blank and save, or clear the fields and re-enter new credentials below.
+            <strong>Credentials are configured.</strong> To update them, change the fields below and save. The client secret is kept unless you enter a new one.
         </div>
         [% ELSE %]
         <div class="alert alert-warning">
@@ -41,31 +62,31 @@
 
         <div class="form-group">
           <label for="auth_url">OAuth2 Token Endpoint URL</label>
-          <input type="url" name="auth_url" id="auth_url" class="form-control" value="[% auth_url %]" placeholder="https://oauth.provider.com/token">
+          <input type="url" name="auth_url" id="auth_url" class="form-control" value="[% auth_url | html %]" placeholder="https://oauth.provider.com/token">
           <p class="help-block">The URL where your OAuth2 provider issues access tokens (e.g., AWS Cognito, custom OAuth2 server).</p>
         </div>
 
         <div class="form-group">
           <label for="client_id">Client ID</label>
-          <input type="text" name="client_id" id="client_id" class="form-control" value="[% client_id %]" placeholder="your_client_id">
+          <input type="text" name="client_id" id="client_id" class="form-control" value="[% client_id | html %]" placeholder="your_client_id">
           <p class="help-block">Your OAuth2 client identifier from the provider.</p>
         </div>
 
         <div class="form-group">
           <label for="client_secret">Client Secret</label>
-          <input type="password" name="client_secret" id="client_secret" class="form-control" value="[% client_secret %]" placeholder="••••••••••••">
+          <input type="password" name="client_secret" id="client_secret" class="form-control" value="[% client_secret | html %]" placeholder="••••••••••••">
           <p class="help-block">Your OAuth2 client secret (will be encrypted and stored securely).</p>
         </div>
 
         <div class="form-group">
           <label for="notice_url">Webhook Endpoint URL</label>
-          <input type="url" name="notice_url" id="notice_url" class="form-control" value="[% notice_url %]" placeholder="https://webhook.endpoint.com/notify">
+          <input type="url" name="notice_url" id="notice_url" class="form-control" value="[% notice_url | html %]" placeholder="https://webhook.endpoint.com/notify">
           <p class="help-block">The URL where webhook notifications should be sent.</p>
         </div>
 
         <div class="form-group">
           <label for="customer_id">Customer ID (Optional)</label>
-          <input type="text" name="customer_id" id="customer_id" class="form-control" value="[% customer_id %]" placeholder="optional_customer_id">
+          <input type="text" name="customer_id" id="customer_id" class="form-control" value="[% customer_id | html %]" placeholder="optional_customer_id">
           <p class="help-block">Optional customer identifier sent in the customer-id header (required by some APIs).</p>
         </div>
       </fieldset>
@@ -88,8 +109,8 @@
 
         <div class="form-group">
           <label for="archive_dir">Archive Directory</label>
-          <input type="text" name="archive_dir" id="archive_dir" class="form-control" value="[% archive_dir %]">
-          <p class="help-block">Directory to store copies of sent notifications for debugging. Files older than 30 days are automatically deleted.</p>
+          <input type="text" name="archive_dir" id="archive_dir" class="form-control" value="[% archive_dir | html %]">
+          <p class="help-block">Directory for run logs and the ids of the messages each run sent, readable only by the Koha user. Files older than 30 days are deleted automatically.</p>
         </div>
       </fieldset>
 
@@ -111,29 +132,29 @@
 
     <hr>
 
-    <h2>Environment Variables</h2>
-    <p>The following optional environment variables can also be set:</p>
+    <h2>koha-conf.xml Settings</h2>
+    <p>The following optional settings can also be added to koha-conf.xml:</p>
     <table class="table table-striped">
       <thead>
         <tr>
-          <th>Variable</th>
+          <th>Setting</th>
           <th>Description</th>
           <th>Default</th>
         </tr>
       </thead>
       <tbody>
         <tr>
-          <td><code>WEBHOOK_ARCHIVE_PATH</code></td>
+          <td><code>webhook_archive_path</code></td>
           <td>Override the archive directory path</td>
           <td><code>/var/lib/koha/{instance}/webhook_notifications_archive</code></td>
         </tr>
         <tr>
-          <td><code>WEBHOOK_TEST_MODE</code></td>
+          <td><code>webhook_test_mode</code></td>
           <td>Set to 1 to enable test mode (generates JSON but doesn't send or update status)</td>
           <td>Not set</td>
         </tr>
         <tr>
-          <td><code>WEBHOOK_VERBOSE</code></td>
+          <td><code>webhook_verbose</code></td>
           <td>Set to 1 for verbose logging output</td>
           <td>Not set</td>
         </tr>
@@ -144,11 +165,11 @@
     <p>To enable webhook notifications for a notice template, add the following YAML front-matter to the notice content:</p>
     <pre>---
 webhook: yes
-patron: [% patron.borrowernumber %]
+patron: [&#37; patron.borrowernumber &#37;]
 # Add other relevant IDs as needed:
-# checkout: [% checkout.issue_id %]
-# hold: [% hold.reserve_id %]
-# library: [% branch.branchcode %]
+# checkout: [&#37; checkout.issue_id &#37;]
+# hold: [&#37; hold.reserve_id &#37;]
+# library: [&#37; branch.branchcode &#37;]
 ---</pre>
 
 [% INCLUDE 'intranet-bottom.inc' %]

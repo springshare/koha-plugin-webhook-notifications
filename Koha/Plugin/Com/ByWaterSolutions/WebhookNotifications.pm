@@ -7,13 +7,13 @@ use base qw(Koha::Plugins::Base);
 use C4::Context;
 use C4::Log qw(logaction);
 use Koha::AuthorisedValues;
+use Koha::Config::SysPrefs;
 use Koha::DateUtils qw(dt_from_string);
 
 use Data::Dumper;
 use File::Path qw(make_path);
 use File::Slurp qw(write_file);
-use File::Temp qw(tempdir);
-use List::Util qw(any);
+use List::Util qw(all any);
 use Log::Log4perl qw(:easy);
 use LWP::UserAgent;
 use IO::Compress::Gzip qw(gzip $GzipError);
@@ -28,7 +28,37 @@ our $MINIMUM_VERSION = "{MINIMUM_VERSION}";
 # Placeholder shown in the configure form's client_secret field. The real
 # secret is never sent to the browser; if this value comes back on save it
 # means the user did not retype the secret, so the stored value must be kept.
-our $MASKED_SECRET_PLACEHOLDER = '••••••••••••';
+our $MASKED_SECRET_PLACEHOLDER = "\x{2022}" x 12;
+
+# The plugin claims messages as 'deleted': 'failed' can restrict patrons, and 'pending' lets Koha send the raw YAML.
+# These failure codes mark its claims: one being sent (retried if still claimed after an hour), one held for the next run.
+our $CLAIMED_FAILURE_CODE = 'WEBHOOK_CLAIMED';
+our $RETRY_FAILURE_CODE   = 'WEBHOOK_RETRY';
+our $STALE_CLAIM_HOURS    = 1;
+our $NO_YAML_FAILURE_CODE = 'No webhook: yes YAML in content';
+
+# Archive and log files this plugin writes
+our $ARCHIVE_DIR_MODE     = 0700;
+our $ARCHIVE_FILE_PATTERN = qr/-Notices-.*\.(?:json|log)$/;
+
+our $CREDENTIALS_PREFERENCE = 'WebhookCredentials';
+
+our @CREDENTIAL_FIELDS = qw(auth_url client_id client_secret notice_url customer_id);
+our @REQUIRED_CREDENTIAL_FIELDS = qw(auth_url client_id client_secret notice_url);
+
+# Fields of each row the full payload carries; everything else stays in Koha
+our %PAYLOAD_FIELDS = (
+    message    => [qw(message_id borrowernumber letter_code message_transport_type time_queued)],
+    patron     => [qw(borrowernumber cardnumber firstname surname email smsalertnumber mobile phone categorycode branchcode lang)],
+    checkout   => [qw(issue_id borrowernumber itemnumber branchcode checkin_library issuedate date_due returndate auto_renew auto_renew_error)],
+    hold       => [qw(reserve_id borrowernumber biblionumber itemnumber branchcode reservedate waitingdate expirationdate patron_expiration_date found cancellationdate cancellation_reason cancellation_reason_description)],
+    item       => [qw(itemnumber biblionumber barcode itemcallnumber location homebranch holdingbranch itype enumchron replacementprice)],
+    biblio     => [qw(biblionumber title subtitle author)],
+    biblioitem => [qw(biblioitemnumber biblionumber isbn issn itemtype)],
+    library    => [qw(branchcode branchname branchemail branchphone)],
+    itemtype   => [qw(itemtype description)],
+);
+our %PAYLOAD_ROW_TYPE = ( pickup_library => 'library', holds => 'hold' );
 
 our $metadata = {
     name            => 'Webhook Notifications',
@@ -72,91 +102,93 @@ sub configure {
     my ($self, $args) = @_;
     my $cgi = $self->{'cgi'};
 
-    unless ($cgi->param('save')) {
-        my $template = $self->get_template({file => 'configure.tt'});
+    return $self->_show_configuration
+        unless $cgi->request_method eq 'POST' && ( $cgi->param('op') // '' ) eq 'cud-save';
 
-        $template->param(
-            archive_dir                        => $self->retrieve_data('archive_dir') || $default_archive_dir,
-            payload_format                     => $self->retrieve_data('payload_format') || 'full',
-            skip_odue_if_other_if_sms_or_email => $self->retrieve_data('skip_odue_if_other_if_sms_or_email'),
-            has_oauth_credentials             => $self->has_oauth_credentials(),
-            auth_url                           => $self->get_display_auth_url(),
-            client_id                          => $self->get_display_client_id(),
-            client_secret                      => $MASKED_SECRET_PLACEHOLDER,
-            notice_url                         => $self->get_display_notice_url(),
-            customer_id                        => $self->get_display_customer_id(),
-        );
+    my %credentials = map { $_ => scalar $cgi->param($_) } @CREDENTIAL_FIELDS;
 
-        $self->output_html($template->output());
-    } else {
-        # Save plugin-specific settings
-        $self->store_data({
-            archive_dir                        => $cgi->param('archive_dir'),
-            payload_format                     => $cgi->param('payload_format'),
-            skip_odue_if_other_if_sms_or_email => $cgi->param('skip_odue_if_other_if_sms_or_email'),
-        });
+    # The form shows a placeholder for the secret; if it comes back, keep the displayed secret
+    my $submitted_secret      = $credentials{client_secret};
+    my $displayed_credentials = $self->_read_credentials;
+    $credentials{client_secret} = _resolve_client_secret( $submitted_secret,
+        $displayed_credentials ? $displayed_credentials->{client_secret} : undef );
 
-        # Save encrypted credentials if provided
-        my $auth_url      = $cgi->param('auth_url');
-        my $client_id     = $cgi->param('client_id');
-        my $client_secret = $cgi->param('client_secret');
-        my $notice_url    = $cgi->param('notice_url');
-        my $customer_id   = $cgi->param('customer_id');
-
-        # The configure form pre-fills the secret field with a masked
-        # placeholder, never the real secret. If the user saves without
-        # retyping it (e.g. while changing an unrelated setting), keep the
-        # stored secret instead of overwriting it with the placeholder.
-        my $stored_syspref = $self->get_decrypted_syspref('WebhookCredentials');
-        $client_secret     = _resolve_client_secret(
-            $client_secret,
-            $stored_syspref ? $stored_syspref->{client_secret} : undef,
-        );
-
-        if ($auth_url && $client_id && $client_secret && $notice_url) {
-            my $credentials = {
-                auth_url      => $auth_url,
-                client_id     => $client_id,
-                client_secret => $client_secret,
-                notice_url    => $notice_url,
-                customer_id   => $customer_id // '',
-            };
-
-            $self->set_encrypted_syspref('WebhookCredentials', $credentials );
-            INFO("OAuth credentials configured via system preference");
-        } else {
-            # Invalidate cache if credentials were cleared
-            if (defined $cgi->param('auth_url') || defined $cgi->param('client_id') ||
-                defined $cgi->param('client_secret') || defined $cgi->param('notice_url')) {
-                $self->invalidate_oauth_credentials_cache();
-                INFO("OAuth credentials cache invalidated");
-            }
-
-            # If any credential field is provided, validate required fields
-            if ($auth_url || $client_id || $client_secret || $notice_url) {
-                unless ($auth_url && $client_id && $client_secret && $notice_url) {
-                    # Partial credentials provided - show error
-                    my $template = $self->get_template({file => 'configure.tt'});
-                    $template->param(
-                        archive_dir                        => $self->retrieve_data('archive_dir') || $default_archive_dir,
-                        payload_format                     => $self->retrieve_data('payload_format') || 'full',
-                        skip_odue_if_other_if_sms_or_email => $self->retrieve_data('skip_odue_if_other_if_sms_or_email'),
-                        has_oauth_credentials             => $self->has_oauth_credentials(),
-                        auth_url                           => $auth_url // '',
-                        client_id                          => $client_id // '',
-                        client_secret                      => $MASKED_SECRET_PLACEHOLDER,
-                        notice_url                         => $notice_url // '',
-                        customer_id                        => $customer_id // '',
-                        error_message => 'All OAuth2 credential fields are required. Please provide auth_url, client_id, client_secret, and notice_url.',
-                    );
-                    $self->output_html($template->output());
-                    return;
-                }
-            }
-        }
-
-        $self->go_home();
+    my $has_credentials = any { $credentials{$_} } @REQUIRED_CREDENTIAL_FIELDS;
+    if ( $has_credentials and my $error = _validate_credentials( \%credentials ) ) {
+        my $is_secret_typed = ( $credentials{client_secret} // '' ) ne '' && $credentials{client_secret} eq ( $submitted_secret // '' );
+        $error .= ' Re-enter the client secret.' if $is_secret_typed;
+        return $self->_show_configuration(
+            { %credentials, client_secret => $MASKED_SECRET_PLACEHOLDER, error_message => $error } );
     }
+
+    $self->store_data({
+        archive_dir                        => scalar $cgi->param('archive_dir'),
+        payload_format                     => scalar $cgi->param('payload_format'),
+        skip_odue_if_other_if_sms_or_email => scalar $cgi->param('skip_odue_if_other_if_sms_or_email'),
+    });
+
+    if ($has_credentials) {
+        $self->_store_credentials( \%credentials );
+        INFO("OAuth credentials configured via system preference");
+    }
+
+    $self->go_home();
+}
+
+=head3 _validate_credentials
+
+Returns why the credentials cannot be stored, or nothing when they can.
+
+=cut
+
+sub _validate_credentials {
+    my ($credentials) = @_;
+
+    return 'All OAuth2 credential fields are required. Please provide auth_url, client_id, client_secret, and notice_url.'
+        unless _has_required_credentials($credentials);
+    return 'The token endpoint and webhook URLs must use https://.'
+        if any { !_is_https( $credentials->{$_} ) } qw(auth_url notice_url);
+    return;
+}
+
+=head3 _is_https
+
+Returns true when C<$url> uses https.
+
+=cut
+
+sub _is_https {
+    my ($url) = @_;
+    return ( $url // '' ) =~ m{^https://}i;
+}
+
+=head3 _show_configuration
+
+Renders the configure form, with C<$overrides> taking precedence over the stored settings.
+
+=cut
+
+sub _show_configuration {
+    my ( $self, $overrides ) = @_;
+
+    my $has_syspref           = C4::Context->preference($CREDENTIALS_PREFERENCE) ? 1 : 0;
+    my $displayed_credentials = $self->_read_credentials;
+
+    my $template = $self->get_template({file => 'configure.tt'});
+    $template->param(
+        archive_dir                        => $self->retrieve_data('archive_dir') || $default_archive_dir,
+        payload_format                     => $self->retrieve_data('payload_format') || 'full',
+        skip_odue_if_other_if_sms_or_email => $self->retrieve_data('skip_odue_if_other_if_sms_or_email'),
+        has_oauth_credentials              => $self->has_oauth_credentials(),
+        has_encrypted_credentials          => $has_syspref,
+        credentials_unreadable             => $has_syspref && !$displayed_credentials,
+        credentials_in_koha_conf           => _read_koha_conf_credentials() ? 1 : 0,
+        ( map { $_ => $displayed_credentials->{$_} // '' } @CREDENTIAL_FIELDS ),
+        client_secret                      => $MASKED_SECRET_PLACEHOLDER,
+        %{ $overrides // {} },
+    );
+
+    $self->output_html($template->output());
 }
 
 =head3 _resolve_client_secret
@@ -189,12 +221,10 @@ or false if it failed.
 
 =cut
 
-sub install() {
+sub install {
     my ($self, $args) = @_;
 
-    unless (-d $default_archive_dir) {
-        make_path($default_archive_dir) or die "Failed to create path '$default_archive_dir': $!";
-    }
+    _make_archive_dir($default_archive_dir);
 
     # Migrate credentials from koha-conf.xml to system preference
     $self->migrate_credentials_from_koha_conf();
@@ -213,11 +243,26 @@ sub upgrade {
     my ($self, $args) = @_;
 
     # Check if migration is needed (only run once)
-    unless (C4::Context->preference('WebhookCredentials')) {
+    unless (C4::Context->preference($CREDENTIALS_PREFERENCE)) {
         $self->migrate_credentials_from_koha_conf();
     }
 
+    chmod $ARCHIVE_DIR_MODE, $default_archive_dir if -d $default_archive_dir;
+
     return 1;
+}
+
+=head3 _make_archive_dir
+
+Creates the archive directory, readable by the Koha user only.
+
+=cut
+
+sub _make_archive_dir {
+    my ($dir) = @_;
+
+    return if -d $dir;
+    make_path( $dir, { mode => $ARCHIVE_DIR_MODE } ) or die "Failed to create path '$dir': $!";
 }
 
 =head3 migrate_credentials_from_koha_conf
@@ -231,29 +276,11 @@ sub migrate_credentials_from_koha_conf {
     my ($self) = @_;
 
     # Check if already migrated
-    return if C4::Context->preference('WebhookCredentials');
+    return if C4::Context->preference($CREDENTIALS_PREFERENCE);
 
-    # Check if credentials exist in koha-conf.xml
-    my $auth_url      = C4::Context->config('webhook_auth_url');
-    my $client_id     = C4::Context->config('webhook_client_id');
-    my $client_secret = C4::Context->config('webhook_client_secret');
-    my $notice_url    = C4::Context->config('webhook_notice_url');
-    my $customer_id   = C4::Context->config('webhook_customer_id');
+    my $credentials = _read_koha_conf_credentials() or return;
 
-    unless ($auth_url && $client_id && $client_secret && $notice_url) {
-        return;  # No credentials to migrate
-    }
-
-    # Encrypt and store as system preference
-    my $credentials = {
-        auth_url      => $auth_url,
-        client_id     => $client_id,
-        client_secret => $client_secret,
-        notice_url    => $notice_url,
-        customer_id   => $customer_id // '',
-    };
-
-    $self->set_encrypted_syspref('WebhookCredentials', $credentials );
+    $self->_store_credentials($credentials);
 
     INFO("Migrated OAuth credentials from koha-conf.xml to system preference");
 }
@@ -266,8 +293,11 @@ after ourselves!
 
 =cut
 
-sub uninstall() {
+sub uninstall {
     my ($self, $args) = @_;
+
+    C4::Context->delete_preference($CREDENTIALS_PREFERENCE) if Koha::Config::SysPrefs->find($CREDENTIALS_PREFERENCE);
+    $self->invalidate_oauth_credentials_cache();
 
     return 1;
 }
@@ -294,6 +324,7 @@ sub get_oauth_token {
     unless ($auth_url && $client_id && $client_secret) {
         die "Missing required OAuth credentials: auth_url, client_id, client_secret";
     }
+    die "The OAuth token endpoint must use https://\n" unless _is_https($auth_url);
 
     my $ua = LWP::UserAgent->new(timeout => 30);
 
@@ -308,7 +339,8 @@ sub get_oauth_token {
     );
 
     unless ($response->is_success) {
-        die "OAuth token request failed: " . $response->status_line . " - " . $response->decoded_content;
+        # The response body can echo the request, so only the status is reported
+        die "OAuth token request failed: " . $response->status_line . "\n";
     }
 
     my $token_data = decode_json($response->decoded_content);
@@ -341,6 +373,7 @@ sub send_to_webhook {
     unless ($notice_url) {
         die "Missing notice_url in OAuth credentials";
     }
+    die "The webhook endpoint must use https://\n" unless _is_https($notice_url);
 
     my $ua = LWP::UserAgent->new(timeout => 60);
 
@@ -554,6 +587,28 @@ in process_message_queue.pl
 sub before_send_messages {
     my ($self, $params) = @_;
 
+    # Logs and archives are readable by the Koha user only
+    my $umask = umask 0077;
+    try {
+        $self->_send_messages($params);
+    } catch {
+        umask $umask;
+        die $_;
+    };
+    umask $umask;
+
+    return;
+}
+
+=head3 _send_messages
+
+Claims the matching queued messages and posts each one to the webhook.
+
+=cut
+
+sub _send_messages {
+    my ($self, $params) = @_;
+
     my $is_cronjob = $0 =~ /process_message_queue.pl$/;
 
     logaction('WEBHOOK_NOTIFICATIONS', 'STARTED', undef, undef, 'cron') if $is_cronjob;
@@ -568,12 +623,11 @@ sub before_send_messages {
 
     my $library_name = C4::Context->preference('LibraryName');
     $library_name =~ s/ /_/g;
-    my $dir      = tempdir(CLEANUP => 0);
     my $ts       = strftime("%Y-%m-%dT%H-%M-%S", gmtime(time()));
     my $filename = "$ts-Notices-$library_name.json";
-    my $realpath = "$dir/$filename";
 
     my $archive_dir = $self->retrieve_data('archive_dir') || $default_archive_dir;
+    my $realpath    = "$archive_dir/$filename";
     my $payload_format = $self->retrieve_data('payload_format') || 'full';
 
     my $info = {
@@ -586,15 +640,14 @@ sub before_send_messages {
         payload_format => $payload_format,
     };
 
+    _make_archive_dir($archive_dir);
+
     Log::Log4perl->easy_init({level => $DEBUG, file => ">>$archive_dir/$ts-Notices-$library_name.log"});
     $is_cronjob && say "WEBHOOK - LOG WRITTEN TO $archive_dir/$ts-Notices-$library_name.log";
 
     INFO("Running WebhookNotifications before_send_messages hook");
 
     if ($archive_dir) {
-        unless (-d $archive_dir) {
-            make_path $archive_dir or die "Failed to create path: $archive_dir";
-        }
 
         if (-d $archive_dir) {
             my $dt = dt_from_string();
@@ -617,6 +670,8 @@ sub before_send_messages {
                 my $file_mtime = (stat($filepath))[9];
                 if ($file_mtime && $file_mtime < $dt->epoch) {
                     unlink($filepath);
+                } elsif ( $f =~ $ARCHIVE_FILE_PATTERN ) {
+                    chmod 0600, $filepath;
                 }
             }
         }
@@ -625,7 +680,19 @@ sub before_send_messages {
     $is_cronjob && say "WEBHOOK - TEST MODE" if $test_mode;
     INFO("TEST MODE IS ENABLED") if $test_mode;
 
-    my $search_params = {status => 'pending', content => {-like => '%webhook: yes%'}};
+    # Pending messages, plus ones a failed token request held back and ones claimed by a run that died
+    my $search_params = {
+        -or => [
+            { status => 'pending' },
+            { status => 'deleted', failure_code => $RETRY_FAILURE_CODE },
+            {
+                status       => 'deleted',
+                failure_code => $CLAIMED_FAILURE_CODE,
+                updated_on   => { '<' => \[ 'NOW() - INTERVAL ? HOUR', $STALE_CLAIM_HOURS ] },
+            },
+        ],
+        content => {-like => '%webhook: yes%'},
+    };
 
     my $message_id = $params->{message_id};
     $search_params->{message_id} = $message_id if $message_id;
@@ -663,38 +730,49 @@ sub before_send_messages {
     my $messages_generated = 0;
 
     my $skip_odue_if_other_if_sms_or_email = $self->retrieve_data('skip_odue_if_other_if_sms_or_email');
-    my $dbh = C4::Context->dbh;
-    my $letter1 = $dbh->selectcol_arrayref(q{SELECT DISTINCT(letter1) FROM overduerules});
-    my $letter2 = $dbh->selectcol_arrayref(q{SELECT DISTINCT(letter2) FROM overduerules});
-    my $letter3 = $dbh->selectcol_arrayref(q{SELECT DISTINCT(letter3) FROM overduerules});
-    my @odue_letter_codes = (@$letter1, @$letter2, @$letter3);
+    my @odue_letter_codes;
+    if ($skip_odue_if_other_if_sms_or_email) {
+        my $dbh = C4::Context->dbh;
+        my $letter1 = $dbh->selectcol_arrayref(q{SELECT DISTINCT(letter1) FROM overduerules});
+        my $letter2 = $dbh->selectcol_arrayref(q{SELECT DISTINCT(letter2) FROM overduerules});
+        my $letter3 = $dbh->selectcol_arrayref(q{SELECT DISTINCT(letter3) FROM overduerules});
+        @odue_letter_codes = (@$letter1, @$letter2, @$letter3);
+    }
 
     # Get OAuth token once for this batch
-    my $oauth_token;
+    my ( $oauth_token, $oauth_error );
     unless ($test_mode) {
         try {
             $oauth_token = $self->get_oauth_token();
             INFO("Successfully obtained OAuth token");
         } catch {
-            $is_cronjob && say "WEBHOOK - ERROR - Failed to get OAuth token: $_";
-            ERROR("Failed to get OAuth token: $_");
-            $info->{oauth_error} = $_;
-            logaction('WEBHOOK_NOTIFICATIONS', 'OAUTH_FAILED', undef, encode_json($info), 'cron') if $is_cronjob;
-            return;
+            $oauth_error = $_;
         };
     }
 
     my @messages = Koha::Notice::Messages->search($search_params, $other_params)->as_list;
     INFO("FOUND " . scalar @messages . " MESSAGES TO PROCESS");
 
+    if ($oauth_error) {
+        # Held rather than left pending, or Koha would send the raw templates itself
+        $_->update( { status => 'deleted', failure_code => $RETRY_FAILURE_CODE } ) for @messages;
+        my $held_message = "Failed to get OAuth token, " . scalar @messages . " messages held for the next run: $oauth_error";
+        $is_cronjob && say "WEBHOOK - ERROR - $held_message";
+        ERROR($held_message);
+        $info->{oauth_error} = $oauth_error;
+        logaction('WEBHOOK_NOTIFICATIONS', 'OAUTH_FAILED', undef, encode_json($info), 'cron') if $is_cronjob;
+        return;
+    }
+
     if (scalar @messages) {
 
         $info->{total_messages_count} += scalar @messages;
 
         unless ($test_mode) {
-            foreach my $m (@messages) {
-                $m->update({status => 'deleted'});
-            }
+            # updated_on is set explicitly: re-claiming a stale claim changes no other column
+            Koha::Notice::Messages->search( { message_id => [ map { $_->id } @messages ] } )
+                ->update( { status => 'deleted', failure_code => $CLAIMED_FAILURE_CODE, updated_on => \'NOW()' } );
+            $_->discard_changes for @messages;
         }
 
         foreach my $m (@messages) {
@@ -711,6 +789,7 @@ sub before_send_messages {
 
                 unless ($yaml) {
                     INFO("MESSAGE ${\($m->id)} skipped - no webhook: yes YAML in content");
+                    $m->update( { status => 'deleted', failure_code => $NO_YAML_FAILURE_CODE } ) unless $test_mode;
                     next;
                 }
 
@@ -721,12 +800,12 @@ sub before_send_messages {
                         $messages_seen->{$m->message_id} = 1;
 
                         my $data;
-                        $data->{message} = $self->scrub_message($m->unblessed);
+                        $data->{message} = $m->unblessed;
 
                         # Handle patron key first in case old checkouts or holds have been anonymized
                         try {
                             $patron         //= Koha::Patrons->find($yaml->{patron}) if $yaml->{patron};
-                            $data->{patron} //= $self->scrub_patron($patron->unblessed) if $patron;
+                            $data->{patron} //= $patron->unblessed if $patron;
                         } catch {
                             $is_cronjob && say "WEBHOOK - Fetching patron failed - $_";
                         };
@@ -749,14 +828,14 @@ sub before_send_messages {
                         }
                         foreach my $checkout (@checkout_objects) {
                             $patron           //= $checkout->patron;
-                            $data->{patron}   = $self->scrub_patron($patron->unblessed);
+                            $data->{patron}   = $patron->unblessed;
                             $data->{library} //= $checkout->library->unblessed;
 
                             my $subdata;
                             my $item = $checkout->item;
                             $subdata->{checkout}   = $checkout->unblessed;
                             $subdata->{item}       = $item->unblessed;
-                            $subdata->{biblio}     = $self->scrub_biblio($item->biblio->unblessed);
+                            $subdata->{biblio}     = $item->biblio->unblessed;
                             $subdata->{biblioitem} = $item->biblioitem->unblessed;
                             $subdata->{itemtype}   = $item->itemtype->unblessed;
 
@@ -773,14 +852,14 @@ sub before_send_messages {
                                 next unless $checkout;
 
                                 $patron //= $checkout->patron;
-                                $data->{patron} //= $self->scrub_patron($patron->unblessed);
+                                $data->{patron} //= $patron->unblessed;
 
                                 my $subdata;
                                 my $item = $checkout->item;
                                 $subdata->{checkout}   = $checkout->unblessed;
                                 $subdata->{library}    = $checkout->library->unblessed;
                                 $subdata->{item}       = $item->unblessed;
-                                $subdata->{biblio}     = $self->scrub_biblio($item->biblio->unblessed);
+                                $subdata->{biblio}     = $item->biblio->unblessed;
                                 $subdata->{biblioitem} = $item->biblioitem->unblessed;
                                 $subdata->{itemtype}   = $item->itemtype->unblessed;
 
@@ -801,14 +880,14 @@ sub before_send_messages {
                             $m->update({status => 'failed', failure_code => "Bib item for hold with id $yaml->{hold} not found"}) && next unless $biblioitem;
 
                             $patron //= $hold->patron;
-                            $data->{patron} //= $self->scrub_patron($patron->unblessed);
+                            $data->{patron} //= $patron->unblessed;
 
                             my $subdata;
                             $subdata->{hold}           = $hold->unblessed;
                             $subdata->{hold}->{cancellation_reason_description}
                                 = _cancellation_reason_label($hold->cancellation_reason);
                             $subdata->{pickup_library} = $hold->branch->unblessed;
-                            $subdata->{biblio}         = $self->scrub_biblio($biblio->unblessed);
+                            $subdata->{biblio}         = $biblio->unblessed;
                             $subdata->{biblioitem}     = $biblioitem->unblessed;
 
                             if (my $item = $hold->item) {
@@ -831,7 +910,7 @@ sub before_send_messages {
                             $m->update({status => 'failed', failure_code => "Bib for old hold with id $yaml->{old_hold} not found"}) && next unless $biblioitem;
 
                             $patron //= $hold->patron;
-                            $data->{patron} //= $self->scrub_patron($patron->unblessed);
+                            $data->{patron} //= $patron->unblessed;
 
                             my $hold_data = $hold->unblessed;
                             $hold_data->{cancellation_reason_description}
@@ -839,8 +918,9 @@ sub before_send_messages {
 
                             my $subdata;
                             $subdata->{holds}          = [$hold_data];
-                            $subdata->{pickup_library} = Koha::Libraries->find($hold->branchcode);
-                            $subdata->{biblio}         = $self->scrub_biblio($biblio->unblessed);
+                            my $pickup_library = Koha::Libraries->find($hold->branchcode);
+                            $subdata->{pickup_library} = $pickup_library->unblessed if $pickup_library;
+                            $subdata->{biblio}         = $biblio->unblessed;
                             $subdata->{biblioitem}     = $biblioitem->unblessed;
 
                             if (my $item = $hold->item) {
@@ -860,7 +940,7 @@ sub before_send_messages {
                                 next unless $hold;
 
                                 $patron //= $hold->patron;
-                                $data->{patron} //= $self->scrub_patron($patron->unblessed);
+                                $data->{patron} //= $patron->unblessed;
 
                                 my $subdata;
                                 my $item = $hold->item;
@@ -871,7 +951,7 @@ sub before_send_messages {
                                 if ($item) {
                                     $subdata->{item}       = $item->unblessed;
                                     $subdata->{itemtype}   = $item->itemtype->unblessed;
-                                    $subdata->{biblio}     = $self->scrub_biblio($item->biblio->unblessed);
+                                    $subdata->{biblio}     = $item->biblio->unblessed;
                                     $subdata->{biblioitem} = $item->biblioitem->unblessed;
                                 }
 
@@ -894,7 +974,7 @@ sub before_send_messages {
                         };
 
                         try {
-                            $data->{biblio} ||= $self->scrub_biblio(Koha::Biblios->find($yaml->{biblio})->unblessed)
+                            $data->{biblio} ||= Koha::Biblios->find($yaml->{biblio})->unblessed
                                 if $yaml->{biblio};
                         } catch {
                             $is_cronjob && say "WEBHOOK - Fetching biblio failed - $_";
@@ -905,12 +985,6 @@ sub before_send_messages {
                                 if $yaml->{biblioitem};
                         } catch {
                             $is_cronjob && say "WEBHOOK - Fetching biblioitem failed - $_";
-                        };
-
-                        try {
-                            $data->{patron}->{account_balance} = $patron->account->balance if $patron;
-                        } catch {
-                            $is_cronjob && say "WEBHOOK - Fetching patron account balance failed - $_";
                         };
 
                         # If enabled, skip sending if this is an overdue notice *and* the patron has an sms number or email address
@@ -931,7 +1005,7 @@ sub before_send_messages {
                             if ($payload_format eq 'minimal') {
                                 $webhook_payload = $self->build_minimal_payload($data, $yaml);
                             } else {
-                                $webhook_payload = $data;
+                                $webhook_payload = _filter_payload_fields($data);
                             }
 
                             # Send to webhook (unless test mode)
@@ -952,9 +1026,13 @@ sub before_send_messages {
                             }
 
                             if ($webhook_success) {
-                                $m->update({status => 'sent'}) unless $test_mode;
+                                $m->update( { status => 'sent', failure_code => undef } ) unless $test_mode;
                                 $messages_generated++;
-                                push(@message_data, $webhook_payload);
+                                push @message_data, {
+                                    message_id             => $m->id,
+                                    letter_code            => $m->letter_code,
+                                    message_transport_type => $m->message_transport_type,
+                                };
                                 $is_cronjob && say "WEBHOOK - MESSAGE DATA: " . Data::Dumper::Dumper($webhook_payload) if $verbose > 1;
                                 $results->{sent}++;
                                 INFO("MESSAGE ${\($m->id)} SENT");
@@ -996,17 +1074,16 @@ sub before_send_messages {
     my $dev_version = '{' . 'VERSION' . '}';
     my $v           = $VERSION eq $dev_version ? "DEVELOPMENT VERSION" : $VERSION;
     my $json        = encode_json({
-        json_structure_version => '3',
+        json_structure_version => '4',
         webhook_plugin_version => $v,
         payload_format         => $payload_format,
         messages               => \@message_data,
     });
 
     if ($archive_dir) {
-        my $archive_path = $archive_dir . "/$filename";
-        write_file($archive_path, $json);
-        $is_cronjob && say "WEBHOOK - FILE WRITTEN TO $archive_path";
-        INFO("WEBHOOK - FILE WRITTEN TO $archive_path");
+        write_file($realpath, $json);
+        $is_cronjob && say "WEBHOOK - FILE WRITTEN TO $realpath";
+        INFO("WEBHOOK - FILE WRITTEN TO $realpath");
     }
 
     logaction('WEBHOOK_NOTIFICATIONS', 'DONE', undef, undef, 'cron') if $is_cronjob;
@@ -1157,6 +1234,55 @@ sub _normalize_yaml_flat_id_list_blocks {
     return join "\n", @out;
 }
 
+=head3 _filter_payload_fields
+
+The full payload with only the C<%PAYLOAD_FIELDS> of each row.
+
+=cut
+
+sub _filter_payload_fields {
+    my ($data) = @_;
+
+    my %row_lists = map { $_ => 1 } qw(checkouts holds);
+    my $payload   = _filter_row_fields( { map { $_ => $data->{$_} } grep { !$row_lists{$_} } keys %$data } );
+    for my $list ( grep { $data->{$_} } keys %row_lists ) {
+        $payload->{$list} = [ map { _filter_row_fields($_) } @{ $data->{$list} } ];
+    }
+
+    return $payload;
+}
+
+=head3 _filter_row_fields
+
+Picks the allow-listed fields of each row in a hash keyed by row type. Unknown keys are dropped.
+
+=cut
+
+sub _filter_row_fields {
+    my ($rows) = @_;
+
+    my %payload_rows;
+    for my $key ( keys %$rows ) {
+        my $fields = $PAYLOAD_FIELDS{ $PAYLOAD_ROW_TYPE{$key} // $key } or next;
+        my $value  = $rows->{$key};
+        $payload_rows{$key} = ref $value eq 'ARRAY' ? [ map { _filter_fields( $_, $fields ) } @$value ] : _filter_fields( $value, $fields );
+    }
+
+    return \%payload_rows;
+}
+
+=head3 _filter_fields
+
+Copies the given fields of a row, skipping ones it does not have.
+
+=cut
+
+sub _filter_fields {
+    my ( $row, $fields ) = @_;
+    return unless ref $row eq 'HASH';
+    return { map { exists $row->{$_} ? ( $_ => $row->{$_} ) : () } @$fields };
+}
+
 =head3 build_minimal_payload
 
 Builds a minimal payload with just IDs and notice type.
@@ -1201,32 +1327,6 @@ sub build_minimal_payload {
     return $payload;
 }
 
-sub scrub_biblio {
-    my ($self, $biblio) = @_;
-
-    delete $biblio->{abstract};
-
-    return $biblio;
-}
-
-sub scrub_patron {
-    my ($self, $patron) = @_;
-
-    delete $patron->{password};
-    delete $patron->{borrowernotes};
-
-    return $patron;
-}
-
-sub scrub_message {
-    my ($self, $message) = @_;
-
-    delete $message->{content};
-    delete $message->{metadata};
-
-    return $message;
-}
-
 sub api_routes {
     my ($self, $args) = @_;
 
@@ -1258,20 +1358,23 @@ sub encrypt_credentials {
 
 =head3 decrypt_credentials
 
-Decrypts encrypted OAuth2 credentials and returns them as a hashref.
+Decrypts encrypted OAuth2 credentials and returns them as a hashref, or nothing when they cannot be decrypted
+(e.g. a missing or changed encryption_key).
 
 =cut
 
 sub decrypt_credentials {
     my ($self, $encrypted_string) = @_;
 
-    require Koha::Encryption;
-    my $cipher = Koha::Encryption->new;
-
-    my $decrypted = $cipher->decrypt_hex($encrypted_string);
-    my $credentials = decode_json($decrypted);
-
-    return $credentials;
+    return try {
+        require Koha::Encryption;
+        my $credentials = decode_json( Koha::Encryption->new->decrypt_hex($encrypted_string) );
+        die "not a credentials hash\n" unless ref $credentials eq 'HASH';
+        $credentials;
+    } catch {
+        warn "$CREDENTIALS_PREFERENCE could not be decrypted: $_";
+        undef;
+    };
 }
 
 =head3 get_oauth_credentials
@@ -1288,32 +1391,46 @@ sub get_oauth_credentials {
     # Return cached credentials if available
     return $oauth_credentials_cache if $oauth_credentials_cache;
 
-    # Try encrypted system preference first
-    my $encrypted = C4::Context->preference('WebhookCredentials');
-    if ($encrypted) {
-        $oauth_credentials_cache = $self->decrypt_credentials($encrypted);
-        return $oauth_credentials_cache;
-    }
+    $oauth_credentials_cache = $self->_read_credentials;
+    return $oauth_credentials_cache;
+}
 
-    # Fallback to koha-conf.xml (plain text)
-    my $auth_url      = C4::Context->config('webhook_auth_url');
-    my $client_id     = C4::Context->config('webhook_client_id');
-    my $client_secret = C4::Context->config('webhook_client_secret');
-    my $notice_url    = C4::Context->config('webhook_notice_url');
-    my $customer_id   = C4::Context->config('webhook_customer_id');
+=head3 _read_credentials
 
-    if ($auth_url && $client_id && $client_secret && $notice_url) {
-        $oauth_credentials_cache = {
-            auth_url      => $auth_url,
-            client_id     => $client_id,
-            client_secret => $client_secret,
-            notice_url    => $notice_url,
-            customer_id   => $customer_id,
-        };
-        return $oauth_credentials_cache;
-    }
+Reads the credentials, uncached: the encrypted system preference wins, and one
+that cannot be decrypted is not silently replaced by koha-conf.xml.
 
-    return;
+=cut
+
+sub _read_credentials {
+    my ($self) = @_;
+
+    my $encrypted = C4::Context->preference($CREDENTIALS_PREFERENCE);
+    return $encrypted ? $self->decrypt_credentials($encrypted) : _read_koha_conf_credentials();
+}
+
+=head3 _read_koha_conf_credentials
+
+The plain text credentials in koha-conf.xml, or nothing unless all required ones are set.
+
+=cut
+
+sub _read_koha_conf_credentials {
+    my %credentials = map { $_ => C4::Context->config("webhook_$_") } @CREDENTIAL_FIELDS;
+
+    return unless _has_required_credentials( \%credentials );
+    return \%credentials;
+}
+
+=head3 _has_required_credentials
+
+Returns true when every required credential field is set.
+
+=cut
+
+sub _has_required_credentials {
+    my ($credentials) = @_;
+    return all { $credentials->{$_} } @REQUIRED_CREDENTIAL_FIELDS;
 }
 
 =head3 has_oauth_credentials
@@ -1325,79 +1442,19 @@ Checks if OAuth2 credentials are configured either in system preference or koha-
 sub has_oauth_credentials {
     my ($self) = @_;
 
-    return 1 if C4::Context->preference('WebhookCredentials');
-    return 1 if (C4::Context->config('webhook_auth_url') &&
-                 C4::Context->config('webhook_client_id') &&
-                 C4::Context->config('webhook_client_secret') &&
-                 C4::Context->config('webhook_notice_url'));
-    return 0;
+    return C4::Context->preference($CREDENTIALS_PREFERENCE) || _read_koha_conf_credentials() ? 1 : 0;
 }
 
-=head3 get_display_auth_url
+=head3 _store_credentials
 
-Returns the display value for the auth URL, checking system preference first then koha-conf.xml.
+Stores the OAuth2 credentials encrypted in the WebhookCredentials system preference.
 
 =cut
 
-sub get_display_auth_url {
-    my ($self) = @_;
-    my $syspref = $self->get_decrypted_syspref('WebhookCredentials');
-    return $syspref->{auth_url} if $syspref;
-    return C4::Context->config('webhook_auth_url') // '';
-}
+sub _store_credentials {
+    my ( $self, $credentials ) = @_;
 
-=head3 get_display_client_id
-
-Returns the display value for the client ID, checking system preference first then koha-conf.xml.
-
-=cut
-
-sub get_display_client_id {
-    my ($self) = @_;
-    my $syspref = $self->get_decrypted_syspref('WebhookCredentials');
-    return $syspref->{client_id} if $syspref;
-    return C4::Context->config('webhook_client_id') // '';
-}
-
-=head3 get_display_notice_url
-
-Returns the display value for the notice URL, checking system preference first then koha-conf.xml.
-
-=cut
-
-sub get_display_notice_url {
-    my ($self) = @_;
-    my $syspref = $self->get_decrypted_syspref('WebhookCredentials');
-    return $syspref->{notice_url} if $syspref;
-    return C4::Context->config('webhook_notice_url') // '';
-}
-
-=head3 get_display_customer_id
-
-Returns the display value for the customer ID, checking system preference first then koha-conf.xml.
-
-=cut
-
-sub get_display_customer_id {
-    my ($self) = @_;
-    my $syspref = $self->get_decrypted_syspref('WebhookCredentials');
-    return $syspref->{customer_id} // '' if $syspref;
-    return C4::Context->config('webhook_customer_id') // '';
-}
-
-=head3 get_decrypted_syspref
-
-Retrieves and decrypts webhook credentials from system preference.
-
-=cut
-
-sub get_decrypted_syspref {
-    my ($self, $preference_name) = @_;
-
-    my $syspref = C4::Context->preference($preference_name);
-    if ( $syspref ) {
-        return $self->decrypt_credentials($syspref);
-    }
+    $self->set_encrypted_syspref( $CREDENTIALS_PREFERENCE, { %$credentials, customer_id => $credentials->{customer_id} // '' } );
 }
 
 =head3 set_encrypted_syspref

@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.11] - 2026-12-14
+### Security
+- Configuration form posts with a CSRF token; a GET no longer saves settings.
+- Configuration template filters every variable.
+- Full payload sends allow-listed fields only; patron `account_balance` dropped.
+- Archive stores message ids only, with `0600` files.
+- Token endpoint and webhook URLs must use `https://`.
+- OAuth failure messages omit the response body.
+- Uninstall removes the `WebhookCredentials` system preference.
+
+### Fixed
+- Messages held for the next run when the token request fails; stale claims retried after an hour.
+- Undecryptable credentials no longer crash the configuration page.
+- Configuration page shows validation errors and saves nothing when they fail.
+- Configuration page warns about plain text `koha-conf.xml` credentials.
+- Saving `koha-conf.xml` credentials no longer requires retyping the secret.
+- Masked client secret displays as bullets, not garbled characters.
+- Messages without webhook YAML record why in `failure_code`.
+
 ## [1.0.10] - 2026-12-10
 ### Changed
 - Minimum Koha version of the kpz is pinned to 25.05.00.
