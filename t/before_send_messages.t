@@ -21,8 +21,10 @@ use File::Temp  qw( tempdir );
 use Mojo::JSON  qw( decode_json );
 
 use C4::Context;
+use Koha::CirculationRules;
 use Koha::Database;
 use Koha::Notice::Messages;
+use Koha::Patrons;
 use Koha::Plugin::Com::ByWaterSolutions::WebhookNotifications;
 
 use t::lib::Mocks;
@@ -73,6 +75,22 @@ sub queue {
     });
     $message->_result->update({updated_on => \$updated_on}) if $updated_on;
     return $message->discard_changes;
+}
+
+sub set_overdue_letter {
+    my ($letter_code) = @_;
+    if ($class->_has_overduerules_table) {
+        C4::Context->dbh->do(q{INSERT INTO overduerules (branchcode, categorycode, letter1) VALUES ('', ?, ?)},
+            undef, $builder->build({source => 'Category'})->{categorycode}, $letter_code);
+    } else {
+        Koha::CirculationRules->set_rule({
+            branchcode   => undef,
+            categorycode => undef,
+            itemtype     => undef,
+            rule_name    => 'overdue_1_notice',
+            rule_value   => $letter_code,
+        });
+    }
 }
 
 sub run_hook { $_[0]->before_send_messages({letter_code => ['WHTEST'], verbose => 0}) }
@@ -276,6 +294,43 @@ subtest 'files from earlier versions are made private' => sub {
     local $Koha::Plugin::Com::ByWaterSolutions::WebhookNotifications::default_archive_dir = $archive_dir;
     $plugin->upgrade;
     is((stat $archive_dir)[2] & 07777, 0700, 'upgrade makes the default archive directory 0700');
+    $schema->storage->txn_rollback;
+};
+
+subtest 'overdue phone notices are skipped for patrons with another channel' => sub {
+    $schema->storage->txn_begin;
+    t::lib::Mocks::mock_preference('EmailFieldPrimary', 'email');
+    set_overdue_letter('WHTEST');
+    my $plugin             = create_plugin({skip_odue_if_other_if_sms_or_email => 1});
+    my $reachable_message  = queue({message_transport_type => 'phone'});
+    my $phone_only_message = queue({message_transport_type => 'phone'});
+    Koha::Patrons->find($reachable_message->borrowernumber)->set({email => 'patron@example.com'})->store;
+    Koha::Patrons->find($phone_only_message->borrowernumber)
+        ->set({email => undef, emailpro => undef, B_email => undef, smsalertnumber => undef})
+        ->store;
+
+    run_hook($plugin);
+    $_->discard_changes for $reachable_message, $phone_only_message;
+    is($reachable_message->status,  'deleted', 'skipped for a patron with an email address');
+    is($phone_only_message->status, 'sent',    'sent to a patron with only a phone');
+    is(scalar @posted_payloads,     1,         'posted once');
+    $schema->storage->txn_rollback;
+};
+
+subtest 'cleanup deletes only old plugin files' => sub {
+    $schema->storage->txn_begin;
+    my $plugin      = create_plugin();
+    my $archive_dir = $plugin->retrieve_data('archive_dir');
+    mkdir $archive_dir, 0700;
+    my $old_plugin_file = "$archive_dir/2026-10-01T00-00-00-Notices-Library.log";
+    my $foreign_file    = "$archive_dir/catalog.txt";
+    File::Slurp::write_file($_, '') for $old_plugin_file, $foreign_file;
+    my $old_mtime = time - 40 * 24 * 60 * 60;
+    utime $old_mtime, $old_mtime, $old_plugin_file, $foreign_file;
+
+    run_hook($plugin);
+    ok(!-e $old_plugin_file, 'an old plugin file is deleted');
+    ok(-e $foreign_file,     'an old file the plugin did not write is kept');
     $schema->storage->txn_rollback;
 };
 

@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Saving `koha-conf.xml` credentials no longer requires retyping the secret.
 - Masked client secret displays as bullets, not garbled characters.
 - Messages without webhook YAML record why in `failure_code`.
+- Skip-overdue-calls option works on Koha 26.06+, and now matches overdue notices at all.
+- Archive cleanup deletes only files the plugin wrote.
 
 ## [1.0.10] - 2026-12-10
 ### Changed

@@ -7,6 +7,7 @@ use base qw(Koha::Plugins::Base);
 use C4::Context;
 use C4::Log qw(logaction);
 use Koha::AuthorisedValues;
+use Koha::CirculationRules;
 use Koha::Config::SysPrefs;
 use Koha::DateUtils qw(dt_from_string);
 
@@ -250,6 +251,31 @@ sub upgrade {
     chmod $ARCHIVE_DIR_MODE, $default_archive_dir if -d $default_archive_dir;
 
     return 1;
+}
+
+=head3 _read_overdue_letter_codes
+
+Returns the letter codes of the overdue notices, from overduerules or, on Koha
+versions that dropped that table, from the overdue_N_notice circulation rules.
+
+=cut
+
+sub _read_overdue_letter_codes {
+    my @letter_codes =
+        _has_overduerules_table()
+        ? @{ C4::Context->dbh->selectcol_arrayref(q{SELECT letter1 FROM overduerules UNION SELECT letter2 FROM overduerules UNION SELECT letter3 FROM overduerules}) }
+        : Koha::CirculationRules->search( { rule_name => { -like => 'overdue\\_%\\_notice' } } )->get_column('rule_value');
+    return grep { $_ } @letter_codes;
+}
+
+=head3 _has_overduerules_table
+
+Returns true when this Koha still has the overduerules table.
+
+=cut
+
+sub _has_overduerules_table {
+    return C4::Context->dbh->selectrow_array(q{SHOW TABLES LIKE 'overduerules'}) ? 1 : 0;
 }
 
 =head3 _make_archive_dir
@@ -665,12 +691,12 @@ sub _send_messages {
             closedir $dirh;
 
             foreach my $f (@files) {
-                next unless $f =~ /log|json$/;
+                next unless $f =~ $ARCHIVE_FILE_PATTERN;
                 my $filepath = "$archive_dir/$f";
                 my $file_mtime = (stat($filepath))[9];
                 if ($file_mtime && $file_mtime < $dt->epoch) {
                     unlink($filepath);
-                } elsif ( $f =~ $ARCHIVE_FILE_PATTERN ) {
+                } else {
                     chmod 0600, $filepath;
                 }
             }
@@ -730,14 +756,7 @@ sub _send_messages {
     my $messages_generated = 0;
 
     my $skip_odue_if_other_if_sms_or_email = $self->retrieve_data('skip_odue_if_other_if_sms_or_email');
-    my @odue_letter_codes;
-    if ($skip_odue_if_other_if_sms_or_email) {
-        my $dbh = C4::Context->dbh;
-        my $letter1 = $dbh->selectcol_arrayref(q{SELECT DISTINCT(letter1) FROM overduerules});
-        my $letter2 = $dbh->selectcol_arrayref(q{SELECT DISTINCT(letter2) FROM overduerules});
-        my $letter3 = $dbh->selectcol_arrayref(q{SELECT DISTINCT(letter3) FROM overduerules});
-        @odue_letter_codes = (@$letter1, @$letter2, @$letter3);
-    }
+    my @odue_letter_codes = $skip_odue_if_other_if_sms_or_email ? _read_overdue_letter_codes() : ();
 
     # Get OAuth token once for this batch
     my ( $oauth_token, $oauth_error );
@@ -988,7 +1007,7 @@ sub _send_messages {
                         };
 
                         # If enabled, skip sending if this is an overdue notice *and* the patron has an sms number or email address
-                        if ($m->message_transport_type eq 'phone' && $skip_odue_if_other_if_sms_or_email && any { $m->{letter_code} eq $_ } @odue_letter_codes) {
+                        if ($m->message_transport_type eq 'phone' && $skip_odue_if_other_if_sms_or_email && any { $m->letter_code eq $_ } @odue_letter_codes) {
                             my $skip = $patron->notice_email_address || $patron->smsalertnumber;
 
                             if ($skip) {
