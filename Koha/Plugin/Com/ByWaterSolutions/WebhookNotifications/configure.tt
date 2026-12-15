@@ -49,15 +49,16 @@
 
       <fieldset>
         <legend>OAuth2 Credentials</legend>
-        [% IF credentials_unreadable %]
-        [% ELSIF has_oauth_credentials %]
+        [% UNLESS credentials_unreadable %]
+        [% IF has_oauth_credentials %]
         <div class="alert alert-success">
-            <strong>Credentials are configured.</strong> To update them, change the fields below and save. The client secret is kept unless you enter a new one.
+            <strong>Credentials are configured.</strong> To update them, change the fields below and save. The client secret is kept unless you enter a new one or change the token endpoint host.
         </div>
         [% ELSE %]
         <div class="alert alert-warning">
             <strong>No credentials configured</strong> yet. Please enter your OAuth2 credentials below.
         </div>
+        [% END %]
         [% END %]
 
         <div class="form-group">

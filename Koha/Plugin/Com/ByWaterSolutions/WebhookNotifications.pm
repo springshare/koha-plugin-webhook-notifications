@@ -13,8 +13,14 @@ use Koha::DateUtils qw(dt_from_string);
 
 use Data::Dumper;
 use File::Path qw(make_path);
-use File::Slurp qw(write_file);
+use File::Glob qw(bsd_glob);
+use File::Slurp qw(read_file write_file);
 use List::Util qw(all any);
+use URI;
+
+# Koha reloads the plugin package on install (Koha::Plugins::_forget_plugin_class), and Log4perl
+# imports into a package only once, so the reload would leave $DEBUG, INFO() and the rest undefined
+BEGIN { delete $Log::Log4perl::IMPORT_CALLED{ +__PACKAGE__ } }
 use Log::Log4perl qw(:easy);
 use LWP::UserAgent;
 use IO::Compress::Gzip qw(gzip $GzipError);
@@ -32,11 +38,15 @@ our $MINIMUM_VERSION = "{MINIMUM_VERSION}";
 our $MASKED_SECRET_PLACEHOLDER = "\x{2022}" x 12;
 
 # The plugin claims messages as 'deleted': 'failed' can restrict patrons, and 'pending' lets Koha send the raw YAML.
-# These failure codes mark its claims: one being sent (retried if still claimed after an hour), one held for the next run.
+# These failure codes mark its claims: one being sent by a run (the code plus a run id, retried if still claimed after
+# an hour), one held for the next run, and one held so long it was given up.
 our $CLAIMED_FAILURE_CODE = 'WEBHOOK_CLAIMED';
 our $RETRY_FAILURE_CODE   = 'WEBHOOK_RETRY';
+our $EXPIRED_FAILURE_CODE = 'WEBHOOK_EXPIRED';
 our $STALE_CLAIM_HOURS    = 1;
+our $MAX_RETRY_DAYS       = 5;
 our $NO_YAML_FAILURE_CODE = 'No webhook: yes YAML in content';
+our $OVERDUE_SKIPPED_FAILURE_CODE = 'Patron has an email address or sms number, overdue phone notice skipped.';
 
 # Archive and log files this plugin writes
 our $ARCHIVE_DIR_MODE     = 0700;
@@ -115,9 +125,18 @@ sub configure {
         $displayed_credentials ? $displayed_credentials->{client_secret} : undef );
 
     my $has_credentials = any { $credentials{$_} } @REQUIRED_CREDENTIAL_FIELDS;
-    if ( $has_credentials and my $error = _validate_credentials( \%credentials ) ) {
-        my $is_secret_typed = ( $credentials{client_secret} // '' ) ne '' && $credentials{client_secret} eq ( $submitted_secret // '' );
+    my $is_secret_typed = _is_secret_typed($submitted_secret);
+    my $error           = $has_credentials && _validate_credentials( \%credentials );
+    if ($error) {
         $error .= ' Re-enter the client secret.' if $is_secret_typed;
+    } elsif ( $has_credentials
+        && $displayed_credentials
+        && !$is_secret_typed
+        && _get_url_host( $credentials{auth_url} ) ne _get_url_host( $displayed_credentials->{auth_url} ) )
+    {
+        $error = 'The token endpoint host changed, so the stored client secret is not sent to it. Re-enter the client secret.';
+    }
+    if ($error) {
         return $self->_show_configuration(
             { %credentials, client_secret => $MASKED_SECRET_PLACEHOLDER, error_message => $error } );
     }
@@ -204,13 +223,31 @@ stored secret is kept. Any other value is a genuinely new secret.
 
 sub _resolve_client_secret {
     my ($submitted, $existing) = @_;
+    return _is_secret_typed($submitted) ? $submitted : $existing;
+}
 
-    return $existing
-        if !defined $submitted
-        || $submitted eq ''
-        || $submitted eq $MASKED_SECRET_PLACEHOLDER;
+=head3 _is_secret_typed
 
-    return $submitted;
+Returns true when the configure form came back with a new secret, not the
+placeholder or an empty field.
+
+=cut
+
+sub _is_secret_typed {
+    my ($submitted) = @_;
+    return defined $submitted && $submitted ne '' && $submitted ne $MASKED_SECRET_PLACEHOLDER;
+}
+
+=head3 _get_url_host
+
+Returns the lowercase host of C<$url>, or an empty string when it has none.
+
+=cut
+
+sub _get_url_host {
+    my ($url) = @_;
+    my $uri = URI->new( $url // '' );
+    return $uri->can('host') ? lc $uri->host : '';
 }
 
 =head3 install
@@ -249,8 +286,59 @@ sub upgrade {
     }
 
     chmod $ARCHIVE_DIR_MODE, $default_archive_dir if -d $default_archive_dir;
+    $self->_strip_old_archives;
 
     return 1;
+}
+
+=head3 _strip_old_archives
+
+Rewrites archives of earlier versions, which kept whole payloads, down to the
+message ids. Each file keeps its age, so cleanup still deletes it on time.
+
+=cut
+
+sub _strip_old_archives {
+    my ($self) = @_;
+
+    my %archive_dirs = map { $_ => 1 } grep { $_ && -d $_ } $default_archive_dir, $self->retrieve_data('archive_dir');
+    for my $archive_file ( map { bsd_glob("$_/*-Notices-*.json") } sort keys %archive_dirs ) {
+        try {
+            my $archive = decode_json( scalar read_file($archive_file) );
+            return if ( $archive->{json_structure_version} // 0 ) >= 4;
+
+            my ( $accessed_at, $modified_at ) = ( stat $archive_file )[ 8, 9 ];
+            write_file(
+                $archive_file,
+                encode_json({
+                    json_structure_version => '4',
+                    webhook_plugin_version => $archive->{webhook_plugin_version},
+                    payload_format         => $archive->{payload_format},
+                    messages               => [ map { _build_archived_message($_) } @{ $archive->{messages} // [] } ],
+                })
+            );
+            chmod 0600, $archive_file;
+            utime $accessed_at, $modified_at, $archive_file;
+        } catch {
+            warn "Could not strip the archive $archive_file: $_";
+        };
+    }
+}
+
+=head3 _build_archived_message
+
+Returns the message ids of a full or minimal payload from an earlier archive.
+
+=cut
+
+sub _build_archived_message {
+    my ($payload) = @_;
+    my $message = $payload->{message} // {};
+    return {
+        message_id             => $message->{message_id}             // $payload->{message_id},
+        letter_code            => $message->{letter_code}            // $payload->{notice_type},
+        message_transport_type => $message->{message_transport_type} // $payload->{transport_type},
+    };
 }
 
 =head3 _read_overdue_letter_codes
@@ -706,17 +794,24 @@ sub _send_messages {
     $is_cronjob && say "WEBHOOK - TEST MODE" if $test_mode;
     INFO("TEST MODE IS ENABLED") if $test_mode;
 
-    # Pending messages, plus ones a failed token request held back and ones claimed by a run that died
+    my $held_message_condition = { status => 'deleted', failure_code => $RETRY_FAILURE_CODE };
+    my $stale_claim_condition  = {
+        status       => 'deleted',
+        failure_code => { -like => "$CLAIMED_FAILURE_CODE%" },
+        updated_on   => { '<' => \[ 'NOW() - INTERVAL ? HOUR', $STALE_CLAIM_HOURS ] },
+    };
+
+    # Held too long to be useful any more, e.g. a hold notice for a hold that has since expired
+    Koha::Notice::Messages->search(
+        {
+            -or         => [ $held_message_condition, $stale_claim_condition ],
+            time_queued => { '<' => \[ 'NOW() - INTERVAL ? DAY', $MAX_RETRY_DAYS ] },
+        }
+    )->update( { failure_code => $EXPIRED_FAILURE_CODE }, { no_triggers => 1 } ) unless $test_mode;
+
+    # Pending messages, plus ones held for the next run and ones claimed by a run that died
     my $search_params = {
-        -or => [
-            { status => 'pending' },
-            { status => 'deleted', failure_code => $RETRY_FAILURE_CODE },
-            {
-                status       => 'deleted',
-                failure_code => $CLAIMED_FAILURE_CODE,
-                updated_on   => { '<' => \[ 'NOW() - INTERVAL ? HOUR', $STALE_CLAIM_HOURS ] },
-            },
-        ],
+        -or     => [ { status => 'pending' }, $held_message_condition, $stale_claim_condition ],
         content => {-like => '%webhook: yes%'},
     };
 
@@ -769,32 +864,46 @@ sub _send_messages {
         };
     }
 
-    my @messages = Koha::Notice::Messages->search($search_params, $other_params)->as_list;
-    INFO("FOUND " . scalar @messages . " MESSAGES TO PROCESS");
+    my @message_ids = Koha::Notice::Messages->search( $search_params, $other_params )->get_column('message_id');
+
+    # The search conditions are repeated, so a message another run claimed since the search is not taken too
+    my $unclaimed_messages
+        = Koha::Notice::Messages->search( { -and => [ $search_params, { message_id => \@message_ids } ] } );
 
     if ($oauth_error) {
         # Held rather than left pending, or Koha would send the raw templates itself
-        $_->update( { status => 'deleted', failure_code => $RETRY_FAILURE_CODE } ) for @messages;
-        my $held_message = "Failed to get OAuth token, " . scalar @messages . " messages held for the next run: $oauth_error";
-        $is_cronjob && say "WEBHOOK - ERROR - $held_message";
-        ERROR($held_message);
+        my $held_count = @message_ids
+            ? $unclaimed_messages->update(
+                { status => 'deleted', failure_code => $RETRY_FAILURE_CODE }, { no_triggers => 1 } ) + 0
+            : 0;
+        my $held_log = "Failed to get OAuth token, $held_count messages held for the next run: $oauth_error";
+        $is_cronjob && say "WEBHOOK - ERROR - $held_log";
+        ERROR($held_log);
         $info->{oauth_error} = $oauth_error;
         logaction('WEBHOOK_NOTIFICATIONS', 'OAUTH_FAILED', undef, encode_json($info), 'cron') if $is_cronjob;
         return;
     }
 
+    my $run_claim = join ' ', $CLAIMED_FAILURE_CODE, $$, time, int rand 1_000_000;
+    my @messages;
+    if ($test_mode) {
+        @messages = Koha::Notice::Messages->search( { message_id => \@message_ids }, { order_by => 'message_id' } )->as_list;
+    } elsif (@message_ids) {
+        $unclaimed_messages->update(
+            { status => 'deleted', failure_code => $run_claim, updated_on => \'NOW()' }, { no_triggers => 1 } );
+        @messages = Koha::Notice::Messages->search( { failure_code => $run_claim }, { order_by => 'message_id' } )->as_list;
+    }
+    INFO("FOUND " . scalar @messages . " MESSAGES TO PROCESS");
+
     if (scalar @messages) {
 
         $info->{total_messages_count} += scalar @messages;
 
-        unless ($test_mode) {
-            # updated_on is set explicitly: re-claiming a stale claim changes no other column
-            Koha::Notice::Messages->search( { message_id => [ map { $_->id } @messages ] } )
-                ->update( { status => 'deleted', failure_code => $CLAIMED_FAILURE_CODE, updated_on => \'NOW()' } );
-            $_->discard_changes for @messages;
-        }
-
         foreach my $m (@messages) {
+            unless ( $test_mode || _renew_claim( $m, $run_claim ) ) {
+                INFO("MESSAGE ${\($m->id)} skipped - claimed by another run");
+                next;
+            }
             $info->{results}->{types}->{$m->letter_code}->{$m->message_transport_type}++;
 
             try {
@@ -1012,7 +1121,7 @@ sub _send_messages {
 
                             if ($skip) {
                                 $m->status('deleted');
-                                $m->failure_code('Patron already received a notification via another channel.');
+                                $m->failure_code($OVERDUE_SKIPPED_FAILURE_CODE);
                                 $m->update();
                                 next;
                             }
@@ -1029,6 +1138,7 @@ sub _send_messages {
 
                             # Send to webhook (unless test mode)
                             my $webhook_success = 1;
+                            my $is_transient_failure;
                             unless ($test_mode) {
                                 my $webhook_result = $self->send_to_webhook({
                                     token   => $oauth_token,
@@ -1038,7 +1148,8 @@ sub _send_messages {
                                 if ($webhook_result->{success}) {
                                     INFO("MESSAGE ${\($m->id)} sent to webhook successfully");
                                 } else {
-                                    $webhook_success = 0;
+                                    $webhook_success      = 0;
+                                    $is_transient_failure = _is_transient_failure( $webhook_result->{status_code} );
                                     $is_cronjob && say "WEBHOOK - ERROR - Webhook request failed: $webhook_result->{status_line}";
                                     ERROR("Webhook request failed for message ${\($m->id)}: $webhook_result->{status_line}");
                                 }
@@ -1056,6 +1167,12 @@ sub _send_messages {
                                 $results->{sent}++;
                                 INFO("MESSAGE ${\($m->id)} SENT");
                                 $info->{results}->{sent}->{successful}++;
+                            } elsif ($is_transient_failure) {
+                                # Held, not failed: a failed message can restrict the patron
+                                $m->update( { status => 'deleted', failure_code => $RETRY_FAILURE_CODE } );
+                                INFO("MESSAGE ${\($m->id)} held for the next run");
+                                $results->{failed}++;
+                                $info->{results}->{sent}->{held}++;
                             } else {
                                 $m->update({status => 'failed', failure_code => 'WEBHOOK_FAILED'}) unless $test_mode;
                                 $results->{failed}++;
@@ -1107,6 +1224,34 @@ sub _send_messages {
 
     logaction('WEBHOOK_NOTIFICATIONS', 'DONE', undef, undef, 'cron') if $is_cronjob;
     logaction('WEBHOOK_NOTIFICATIONS', 'MESSAGES_PROCESSED', undef, encode_json($info), 'cron') if $is_cronjob;
+}
+
+=head3 _renew_claim
+
+Returns true when C<$message> is still claimed by this run, and restarts its
+stale claim window. A run that outlasts the window loses its unsent messages
+to the next run, which then sends them instead.
+
+=cut
+
+sub _renew_claim {
+    my ( $message, $run_claim ) = @_;
+    my $renewed_count = Koha::Notice::Messages->search( { message_id => $message->id, failure_code => $run_claim } )
+        ->update( { updated_on => \'NOW()' }, { no_triggers => 1 } );
+    return $renewed_count > 0;
+}
+
+=head3 _is_transient_failure
+
+Returns true when a webhook response with C<$status_code> is worth retrying:
+a server error, a timeout (LWP reports those as 500), or a rate limit.
+
+=cut
+
+sub _is_transient_failure {
+    my ($status_code) = @_;
+    $status_code //= 0;
+    return $status_code >= 500 || $status_code == 408 || $status_code == 429;
 }
 
 =head3 _strip_pound_comments_and_continuations

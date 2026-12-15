@@ -37,20 +37,20 @@ my $schema = Koha::Database->new->schema;
 C4::Context->disable_syspref_cache;
 my $builder = t::lib::TestBuilder->new;
 
-my ($token_error, $on_post, @posted_payloads);
+my ($token_error, $on_post, $webhook_response, @posted_payloads);
 my $plugin_mock = Test::MockModule->new($class);
 $plugin_mock->mock(get_oauth_token => sub { die $token_error if $token_error; 'token' });
 $plugin_mock->mock(
     send_to_webhook => sub {
         push @posted_payloads, $_[1]->{payload};
         $on_post->($_[1]->{payload}) if $on_post;
-        {success => 1, status_line => '200 OK'};
+        $webhook_response // {success => 1, status_code => 200, status_line => '200 OK'};
     }
 );
 
 sub create_plugin {
     my ($settings) = @_;
-    ($token_error, $on_post, @posted_payloads) = ();
+    ($token_error, $on_post, $webhook_response, @posted_payloads) = ();
     my $plugin = $class->new;
     $plugin->store_data(
         {archive_dir => tempdir(CLEANUP => 1) . '/archive', payload_format => 'full', %{$settings // {}}});
@@ -58,8 +58,9 @@ sub create_plugin {
 }
 
 sub queue {
-    my ($values)   = @_;
-    my $updated_on = delete $values->{updated_on};
+    my ($values)    = @_;
+    my $updated_on  = delete $values->{updated_on};
+    my $time_queued = delete $values->{time_queued};
     my $patron     = $builder->build_object({class => 'Koha::Patrons'});
     my $message    = $builder->build_object({
         class => 'Koha::Notice::Messages',
@@ -73,7 +74,12 @@ sub queue {
             %{$values // {}},
         },
     });
-    $message->_result->update({updated_on => \$updated_on}) if $updated_on;
+    # One statement: updated_on would otherwise move when time_queued is set
+    my %timestamps = (
+        ($time_queued ? (time_queued => \$time_queued) : ()),
+        ($updated_on  ? (updated_on  => \$updated_on)  : ()),
+    );
+    $message->_result->update(\%timestamps) if %timestamps;
     return $message->discard_changes;
 }
 
@@ -93,7 +99,11 @@ sub set_overdue_letter {
     }
 }
 
-sub run_hook { $_[0]->before_send_messages({letter_code => ['WHTEST'], verbose => 0}) }
+sub run_hook { $_[0]->before_send_messages({letter_code => ['WHTEST', 'WHHOLD'], verbose => 0}) }
+
+my $CLAIMED_FAILURE_CODE = $Koha::Plugin::Com::ByWaterSolutions::WebhookNotifications::CLAIMED_FAILURE_CODE;
+my $RETRY_FAILURE_CODE   = $Koha::Plugin::Com::ByWaterSolutions::WebhookNotifications::RETRY_FAILURE_CODE;
+my $EXPIRED_FAILURE_CODE = $Koha::Plugin::Com::ByWaterSolutions::WebhookNotifications::EXPIRED_FAILURE_CODE;
 
 subtest 'a sent message is no longer marked as claimed' => sub {
     $schema->storage->txn_begin;
@@ -304,16 +314,25 @@ subtest 'overdue phone notices are skipped for patrons with another channel' => 
     my $plugin             = create_plugin({skip_odue_if_other_if_sms_or_email => 1});
     my $reachable_message  = queue({message_transport_type => 'phone'});
     my $phone_only_message = queue({message_transport_type => 'phone'});
-    Koha::Patrons->find($reachable_message->borrowernumber)->set({email => 'patron@example.com'})->store;
+    my $reachable_patron   = Koha::Patrons->find($reachable_message->borrowernumber);
+    my $hold_call          = queue({
+        message_transport_type => 'phone',
+        letter_code            => 'WHHOLD',
+        borrowernumber         => $reachable_patron->borrowernumber,
+        content => "---\nwebhook: yes\npatron: " . $reachable_patron->borrowernumber . "\n---\n",
+    });
+    $reachable_patron->set({email => 'patron@example.com'})->store;
     Koha::Patrons->find($phone_only_message->borrowernumber)
         ->set({email => undef, emailpro => undef, B_email => undef, smsalertnumber => undef})
         ->store;
 
     run_hook($plugin);
-    $_->discard_changes for $reachable_message, $phone_only_message;
-    is($reachable_message->status,  'deleted', 'skipped for a patron with an email address');
-    is($phone_only_message->status, 'sent',    'sent to a patron with only a phone');
-    is(scalar @posted_payloads,     1,         'posted once');
+    $_->discard_changes for $reachable_message, $phone_only_message, $hold_call;
+    is($reachable_message->status, 'deleted', 'skipped for a patron with an email address');
+    like($reachable_message->failure_code, qr/overdue phone notice skipped/, 'and records why');
+    is($phone_only_message->status, 'sent', 'sent to a patron with only a phone');
+    is($hold_call->status,          'sent', 'a call that is not an overdue is sent to a patron with an email address');
+    is(scalar @posted_payloads,     2,      'posted twice');
     $schema->storage->txn_rollback;
 };
 
@@ -349,6 +368,133 @@ subtest 'the umask is restored after the hook' => sub {
     is(umask, 0022,              'after a run that died');
 
     umask $umask;
+    $schema->storage->txn_rollback;
+};
+
+subtest 'a message another run took over is not sent again' => sub {
+    $schema->storage->txn_begin;
+    my $plugin         = create_plugin();
+    my $first_message  = queue();
+    my $second_message = queue();
+
+    # As if a later run re-claimed the second message while this run was busy with the first
+    my $other_claim = "$CLAIMED_FAILURE_CODE other-run";
+    $on_post = sub {
+        C4::Context->dbh->do('UPDATE message_queue SET failure_code = ? WHERE message_id = ?',
+            undef, $other_claim, $second_message->message_id);
+        $on_post = undef;
+    };
+    run_hook($plugin);
+    $_->discard_changes for $first_message, $second_message;
+    is($first_message->status,         'sent',       'the first message is sent');
+    is(scalar @posted_payloads,        1,            'the taken-over message is not posted');
+    is($second_message->failure_code,  $other_claim, 'and is left to the run that took it');
+    $schema->storage->txn_rollback;
+};
+
+subtest 'messages held too long are given up' => sub {
+    $schema->storage->txn_begin;
+    my $plugin        = create_plugin();
+    my $max_days      = $Koha::Plugin::Com::ByWaterSolutions::WebhookNotifications::MAX_RETRY_DAYS;
+    my $too_old       = "NOW() - INTERVAL " . ($max_days + 1) . " DAY";
+    my $old_held      = queue({status => 'deleted', failure_code => $RETRY_FAILURE_CODE, time_queued => $too_old});
+    my $old_stranded  = queue({
+        status       => 'deleted',
+        failure_code => $CLAIMED_FAILURE_CODE,
+        time_queued  => $too_old,
+        updated_on   => 'NOW() - INTERVAL 2 HOUR',
+    });
+    my $recent_held = queue({status => 'deleted', failure_code => $RETRY_FAILURE_CODE});
+
+    run_hook($plugin);
+    $_->discard_changes for $old_held, $old_stranded, $recent_held;
+    is($old_held->status,           'deleted',             'an old held message stays unsent');
+    is($old_held->failure_code,     $EXPIRED_FAILURE_CODE, 'and is marked as given up');
+    is($old_stranded->failure_code, $EXPIRED_FAILURE_CODE, 'an old stranded message is given up too');
+    is($recent_held->status,        'sent',                'a recent held message is sent');
+    is(scalar @posted_payloads,     1,                     'only the recent message is posted');
+    $schema->storage->txn_rollback;
+};
+
+subtest 'a webhook outage holds the message, a rejected message fails' => sub {
+    $schema->storage->txn_begin;
+    my $plugin = create_plugin();
+
+    my %response_for = (
+        'server error'       => {success => 0, status_code => 503, status_line => '503 Service Unavailable'},
+        'timeout'            => {success => 0, status_code => 500, status_line => '500 read timeout'},
+        'rate limit'         => {success => 0, status_code => 429, status_line => '429 Too Many Requests'},
+    );
+    for my $case (sort keys %response_for) {
+        my $message = queue();
+        $webhook_response = $response_for{$case};
+        run_hook($plugin);
+        $message->discard_changes;
+        is($message->status,       'deleted',           "$case: not failed, so the patron is not restricted");
+        is($message->failure_code, $RETRY_FAILURE_CODE, "$case: held for the next run");
+
+        $webhook_response = undef;
+        run_hook($plugin);
+        $message->discard_changes;
+        is($message->status, 'sent', "$case: the next run sends it");
+    }
+
+    my $rejected_message = queue();
+    $webhook_response = {success => 0, status_code => 400, status_line => '400 Bad Request'};
+    run_hook($plugin);
+    $rejected_message->discard_changes;
+    is($rejected_message->status,       'failed',         'a rejected message fails');
+    is($rejected_message->failure_code, 'WEBHOOK_FAILED', 'with the webhook failure code');
+    $schema->storage->txn_rollback;
+};
+
+subtest 'upgrade strips patron data from archives of earlier versions' => sub {
+    $schema->storage->txn_begin;
+    my $plugin      = create_plugin();
+    my $archive_dir = $plugin->retrieve_data('archive_dir');
+    mkdir $archive_dir, 0755;
+
+    my $full_archive = "$archive_dir/2026-12-01T00-00-00-Notices-Library.json";
+    File::Slurp::write_file(
+        $full_archive,
+        Mojo::JSON::encode_json({
+            json_structure_version => '3',
+            payload_format         => 'full',
+            messages               => [{
+                message => {message_id => 11, letter_code => 'HOLD', message_transport_type => 'email'},
+                patron  => {surname    => 'Privatesurname', dateofbirth => '1980-01-01'},
+            }],
+        })
+    );
+    my $minimal_archive = "$archive_dir/2026-12-02T00-00-00-Notices-Library.json";
+    File::Slurp::write_file(
+        $minimal_archive,
+        Mojo::JSON::encode_json({
+            json_structure_version => '3',
+            payload_format         => 'minimal',
+            messages               => [{message_id => 12, notice_type => 'ODUE', transport_type => 'sms', patron_id => 7}],
+        })
+    );
+    my $archived_at = time - 5 * 24 * 60 * 60;
+    utime $archived_at, $archived_at, $full_archive, $minimal_archive;
+
+    local $Koha::Plugin::Com::ByWaterSolutions::WebhookNotifications::default_archive_dir = tempdir(CLEANUP => 1);
+    $plugin->upgrade;
+
+    my $full_content = read_file($full_archive);
+    unlike($full_content, qr/Privatesurname|1980-01-01/, 'patron data is gone');
+    is_deeply(
+        decode_json($full_content)->{messages},
+        [{message_id => 11, letter_code => 'HOLD', message_transport_type => 'email'}],
+        'the full archive keeps the message ids'
+    );
+    is_deeply(
+        decode_json(read_file($minimal_archive))->{messages},
+        [{message_id => 12, letter_code => 'ODUE', message_transport_type => 'sms'}],
+        'the minimal archive keeps the message ids'
+    );
+    is((stat $full_archive)[9],         $archived_at, 'the file keeps its age, so cleanup still deletes it on time');
+    is((stat $full_archive)[2] & 07777, 0600,         'and is private');
     $schema->storage->txn_rollback;
 };
 

@@ -180,4 +180,28 @@ subtest 'a rejected save asks to re-enter a newly typed secret' => sub {
     $schema->storage->txn_rollback;
 };
 
+subtest 'a new token endpoint host needs the secret again' => sub {
+    start_test();
+    my $masked_secret = $Koha::Plugin::Com::ByWaterSolutions::WebhookNotifications::MASKED_SECRET_PLACEHOLDER;
+    submit_configure(POST => {op => 'cud-save', %CREDENTIALS});
+
+    my $other_host_url = 'https://auth.attacker.example/token';
+    like(
+        submit_configure(POST => {op => 'cud-save', %CREDENTIALS, auth_url => $other_host_url, client_secret => $masked_secret}),
+        qr/Re-enter the client secret/,
+        'keeping the secret for another host is refused'
+    );
+    is($class->new->get_oauth_credentials->{auth_url}, $CREDENTIALS{auth_url}, 'and the old endpoint is kept');
+
+    my $same_host_url = 'https://auth.example.com/oauth2/token';
+    submit_configure(POST => {op => 'cud-save', %CREDENTIALS, auth_url => $same_host_url, client_secret => $masked_secret});
+    is($class->new->get_oauth_credentials->{auth_url}, $same_host_url, 'a new path on the same host keeps the secret');
+
+    submit_configure(POST => {op => 'cud-save', %CREDENTIALS, auth_url => $other_host_url, client_secret => 'new-secret'});
+    my $credentials = $class->new->get_oauth_credentials;
+    is($credentials->{auth_url},      $other_host_url, 'another host with a retyped secret is stored');
+    is($credentials->{client_secret}, 'new-secret',    'with the new secret');
+    $schema->storage->txn_rollback;
+};
+
 done_testing;

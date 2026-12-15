@@ -66,6 +66,11 @@
             }
           }
         }
+      },
+      "x-koha-authorization":{
+        "permissions":{
+          "tools":"edit_notices"
+        }
       }
     }
   },
@@ -128,6 +133,11 @@
               }
             }
           }
+        }
+      },
+      "x-koha-authorization":{
+        "permissions":{
+          "tools":"edit_notices"
         }
       }
     }

@@ -4,17 +4,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.0.11] - 2026-12-14
+## [Unreleased]
 ### Security
+- Inbound API routes require a logged in user with the `edit_notices` permission.
 - Configuration form posts with a CSRF token; a GET no longer saves settings.
 - Configuration template filters every variable.
+- Changing the token endpoint host requires re-entering the client secret.
 - Full payload sends allow-listed fields only; patron `account_balance` dropped.
-- Archive stores message ids only, with `0600` files.
+- Archive stores message ids only, with `0600` files; upgrade strips older archives.
 - Token endpoint and webhook URLs must use `https://`.
 - OAuth failure messages omit the response body.
 - Uninstall removes the `WebhookCredentials` system preference.
 
+### Changed
+- Skip-overdue-calls option skips only overdue calls, not every phone notice.
+- Webhook server errors, timeouts and rate limits hold the message for the next run instead of failing it.
+- Messages queued more than 5 days ago are no longer retried (`WEBHOOK_EXPIRED`).
+
 ### Fixed
+- Two runs, or a run longer than an hour, no longer send the same message twice.
+- Install and upgrade on Koha main, which reloads the plugin package.
 - Messages held for the next run when the token request fails; stale claims retried after an hour.
 - Undecryptable credentials no longer crash the configuration page.
 - Configuration page shows validation errors and saves nothing when they fail.
@@ -22,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Saving `koha-conf.xml` credentials no longer requires retyping the secret.
 - Masked client secret displays as bullets, not garbled characters.
 - Messages without webhook YAML record why in `failure_code`.
-- Skip-overdue-calls option works on Koha 26.06+, and now matches overdue notices at all.
+- Skip-overdue-calls option works on Koha 26.06+.
 - Archive cleanup deletes only files the plugin wrote.
 
 ## [1.0.10] - 2026-12-10

@@ -51,9 +51,10 @@ Additional settings are available in the Koha plugin configuration:
 ## Security
 
 - Credentials are encrypted with Koha's encryption system (AES-256) in the `WebhookCredentials` system preference, which uninstalling the plugin removes. `koha-conf.xml` credentials are migrated to it on install and upgrade. The client secret is never sent back to the browser.
-- The configuration form posts with Koha's CSRF token. The token endpoint and webhook URLs must use `https://`; nothing is sent to an `http://` URL.
-- The archive directory holds run logs and the ids of sent messages. Its files are `0600`; the default directory, and any the plugin creates, are `0700`. Files older than 30 days are deleted.
-- Messages are claimed before sending (`status` `deleted`, `failure_code` `WEBHOOK_CLAIMED`) so Koha does not send the raw YAML itself. If the token request fails they are held as `WEBHOOK_RETRY` and sent by the next run; if a run dies, its claimed messages are retried after an hour.
+- The configuration form posts with Koha's CSRF token. The token endpoint and webhook URLs must use `https://`; nothing is sent to an `http://` URL. Changing the token endpoint host requires re-entering the client secret.
+- The archive directory holds run logs and the ids of sent messages. Its files are `0600`; the default directory, and any the plugin creates, are `0700`. Files older than 30 days are deleted. Upgrading strips archives of earlier versions down to message ids.
+- Messages are claimed before sending (`status` `deleted`, `failure_code` `WEBHOOK_CLAIMED <run id>`) so Koha does not send the raw YAML itself, and two runs never send the same message. If the token request fails, or the webhook answers with a server error, timeout or rate limit, they are held as `WEBHOOK_RETRY` and sent by the next run; if a run dies, its claimed messages are retried after an hour. Messages queued more than 5 days ago are given up as `WEBHOOK_EXPIRED` instead. Other webhook errors mark the message `failed` (`WEBHOOK_FAILED`).
+- The inbound API routes require a logged in user with the `edit_notices` permission.
 
 ## Authentication Flow
 
@@ -304,7 +305,7 @@ library: [% branch.id %]
 
 ## Inbound API (Optional)
 
-For asynchronous webhook workflows, the plugin provides API endpoints that external services can call to update message status in Koha:
+For asynchronous webhook workflows, the plugin provides API endpoints that external services can call to update message status in Koha. They need an API user with the "Define notices" (`tools` / `edit_notices`) permission:
 
 ### Update Message Status
 ```
