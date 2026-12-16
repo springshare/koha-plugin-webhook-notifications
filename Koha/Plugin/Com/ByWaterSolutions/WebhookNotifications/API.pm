@@ -21,6 +21,8 @@ use Mojo::Base 'Mojolicious::Controller';
 
 use Koha::Notice::Messages;
 
+our $DELIVERY_FAILED_FAILURE_CODE = 'WEBHOOK_DELIVERY_FAILED';
+
 =head1 API
 
 =head2 Class Methods
@@ -30,6 +32,7 @@ use Koha::Notice::Messages;
 Updates the status of a message in the Koha message queue.
 This endpoint allows external webhook services to report back
 the delivery status of messages (for asynchronous workflows).
+A failed delivery is stored as deleted, since failed can restrict the patron.
 
 =cut
 
@@ -58,7 +61,9 @@ sub update_message_status {
         );
     }
 
-    $message->status($status);
+    my $is_failed = $status eq 'failed';
+    $message->status($is_failed ? 'deleted' : $status);
+    $message->failure_code($is_failed ? $DELIVERY_FAILED_FAILURE_CODE : undef);
     $message->subject($subject) if $subject;
     $message->content($content) if $content;
     $message->store();

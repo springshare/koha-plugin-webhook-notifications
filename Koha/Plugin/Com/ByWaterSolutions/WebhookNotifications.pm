@@ -15,13 +15,10 @@ use Data::Dumper;
 use File::Path qw(make_path);
 use File::Glob qw(bsd_glob);
 use File::Slurp qw(read_file write_file);
+use IO::Handle;
 use List::Util qw(all any);
 use URI;
 
-# Koha reloads the plugin package on install (Koha::Plugins::_forget_plugin_class), and Log4perl
-# imports into a package only once, so the reload would leave $DEBUG, INFO() and the rest undefined
-BEGIN { delete $Log::Log4perl::IMPORT_CALLED{ +__PACKAGE__ } }
-use Log::Log4perl qw(:easy);
 use LWP::UserAgent;
 use IO::Compress::Gzip qw(gzip $GzipError);
 use Mojo::JSON qw(encode_json decode_json);
@@ -37,7 +34,7 @@ our $MINIMUM_VERSION = "{MINIMUM_VERSION}";
 # means the user did not retype the secret, so the stored value must be kept.
 our $MASKED_SECRET_PLACEHOLDER = "\x{2022}" x 12;
 
-# The plugin claims messages as 'deleted': 'failed' can restrict patrons, and 'pending' lets Koha send the raw YAML.
+# Messages the plugin claims or gives up are 'deleted': 'failed' can restrict patrons, and 'pending' lets Koha send the raw YAML.
 # These failure codes mark its claims: one being sent by a run (the code plus a run id, retried if still claimed after
 # an hour), one held for the next run, and one held so long it was given up.
 our $CLAIMED_FAILURE_CODE = 'WEBHOOK_CLAIMED';
@@ -51,6 +48,9 @@ our $OVERDUE_SKIPPED_FAILURE_CODE = 'Patron has an email address or sms number, 
 # Archive and log files this plugin writes
 our $ARCHIVE_DIR_MODE     = 0700;
 our $ARCHIVE_FILE_PATTERN = qr/-Notices-.*\.(?:json|log)$/;
+
+# Log of the current run. Not Log4perl: its setup is shared by the whole process, and the hook also runs in Koha's web workers.
+our $run_log;
 
 our $CREDENTIALS_PREFERENCE = 'WebhookCredentials';
 
@@ -149,7 +149,6 @@ sub configure {
 
     if ($has_credentials) {
         $self->_store_credentials( \%credentials );
-        INFO("OAuth credentials configured via system preference");
     }
 
     $self->go_home();
@@ -395,8 +394,6 @@ sub migrate_credentials_from_koha_conf {
     my $credentials = _read_koha_conf_credentials() or return;
 
     $self->_store_credentials($credentials);
-
-    INFO("Migrated OAuth credentials from koha-conf.xml to system preference");
 }
 
 =head3 uninstall
@@ -736,7 +733,7 @@ sub _send_messages {
     my $verbose   = C4::Context->config('webhook_verbose') || $params->{verbose};
 
     my $library_name = C4::Context->preference('LibraryName');
-    $library_name =~ s/ /_/g;
+    $library_name =~ s{[ /]}{_}g;
     my $ts       = strftime("%Y-%m-%dT%H-%M-%S", gmtime(time()));
     my $filename = "$ts-Notices-$library_name.json";
 
@@ -756,10 +753,10 @@ sub _send_messages {
 
     _make_archive_dir($archive_dir);
 
-    Log::Log4perl->easy_init({level => $DEBUG, file => ">>$archive_dir/$ts-Notices-$library_name.log"});
-    $is_cronjob && say "WEBHOOK - LOG WRITTEN TO $archive_dir/$ts-Notices-$library_name.log";
+    local $run_log = _open_run_log("$archive_dir/$ts-Notices-$library_name.log");
+    $is_cronjob && $run_log && say "WEBHOOK - LOG WRITTEN TO $archive_dir/$ts-Notices-$library_name.log";
 
-    INFO("Running WebhookNotifications before_send_messages hook");
+    _log('INFO', "Running WebhookNotifications before_send_messages hook");
 
     if ($archive_dir) {
 
@@ -792,7 +789,7 @@ sub _send_messages {
     }
 
     $is_cronjob && say "WEBHOOK - TEST MODE" if $test_mode;
-    INFO("TEST MODE IS ENABLED") if $test_mode;
+    _log('INFO', "TEST MODE IS ENABLED") if $test_mode;
 
     my $held_message_condition = { status => 'deleted', failure_code => $RETRY_FAILURE_CODE };
     my $stale_claim_condition  = {
@@ -835,18 +832,24 @@ sub _send_messages {
         if ref($params->{letter_code}) eq q{} && $params->{letter_code};
 
     $is_cronjob && say "WEBHOOK - SEARCH PARAMETERS: " . Data::Dumper::Dumper($search_params) if $verbose;
-    INFO("SEARCH PARAMETERS: " . Data::Dumper::Dumper($search_params));
+    _log('INFO', "SEARCH PARAMETERS: " . Data::Dumper::Dumper($search_params));
     $info->{search_params} = $search_params;
 
     my $other_params = {};
     $other_params->{rows} = $params->{limit} if $params->{limit};
     $is_cronjob && say "OTHER PARAMETERS: " . Data::Dumper::Dumper($other_params);
-    INFO("OTHER PARAMETERS: " . Data::Dumper::Dumper($other_params));
+    _log('INFO', "OTHER PARAMETERS: " . Data::Dumper::Dumper($other_params));
     $info->{other_params}         = $other_params;
     $info->{total_messages_count} = 0;
 
     my $results = {sent => 0, failed => 0};
     my @message_data;
+    my $give_up = sub {
+        my ($message, $failure_code) = @_;
+        $message->update({status => 'deleted', failure_code => $failure_code}) unless $test_mode;
+        $results->{failed}++;
+        $info->{results}->{sent}->{failed}++;
+    };
     my $messages_seen      = {};
     my $messages_generated = 0;
 
@@ -858,7 +861,7 @@ sub _send_messages {
     unless ($test_mode) {
         try {
             $oauth_token = $self->get_oauth_token();
-            INFO("Successfully obtained OAuth token");
+            _log('INFO', "Successfully obtained OAuth token");
         } catch {
             $oauth_error = $_;
         };
@@ -878,7 +881,7 @@ sub _send_messages {
             : 0;
         my $held_log = "Failed to get OAuth token, $held_count messages held for the next run: $oauth_error";
         $is_cronjob && say "WEBHOOK - ERROR - $held_log";
-        ERROR($held_log);
+        _log('ERROR', $held_log);
         $info->{oauth_error} = $oauth_error;
         logaction('WEBHOOK_NOTIFICATIONS', 'OAUTH_FAILED', undef, encode_json($info), 'cron') if $is_cronjob;
         return;
@@ -893,7 +896,7 @@ sub _send_messages {
             { status => 'deleted', failure_code => $run_claim, updated_on => \'NOW()' }, { no_triggers => 1 } );
         @messages = Koha::Notice::Messages->search( { failure_code => $run_claim }, { order_by => 'message_id' } )->as_list;
     }
-    INFO("FOUND " . scalar @messages . " MESSAGES TO PROCESS");
+    _log('INFO', "FOUND " . scalar @messages . " MESSAGES TO PROCESS");
 
     if (scalar @messages) {
 
@@ -901,22 +904,21 @@ sub _send_messages {
 
         foreach my $m (@messages) {
             unless ( $test_mode || _renew_claim( $m, $run_claim ) ) {
-                INFO("MESSAGE ${\($m->id)} skipped - claimed by another run");
+                _log('INFO', "MESSAGE ${\($m->id)} skipped - claimed by another run");
                 next;
             }
             $info->{results}->{types}->{$m->letter_code}->{$m->message_transport_type}++;
 
             try {
                 $is_cronjob && say "WEBHOOK - WORKING ON MESSAGE " . $m->id if $verbose;
-                INFO("WORKING ON MESSAGE " . $m->id);
+                _log('INFO', "WORKING ON MESSAGE " . $m->id);
                 $is_cronjob && say "WEBHOOK - CONTENT:\n" . $m->content if $verbose > 2;
-                TRACE("MESSAGE CONTENTS: " . Data::Dumper::Dumper($m->unblessed));
                 my $content = $m->content();
                 my ( $docs, $orphans ) = $self->load_yaml_documents_from_message_content($content);
                 my $yaml    = $self->merge_webhook_yaml_documents( $docs, $orphans );
 
                 unless ($yaml) {
-                    INFO("MESSAGE ${\($m->id)} skipped - no webhook: yes YAML in content");
+                    _log('INFO', "MESSAGE ${\($m->id)} skipped - no webhook: yes YAML in content");
                     $m->update( { status => 'deleted', failure_code => $NO_YAML_FAILURE_CODE } ) unless $test_mode;
                     next;
                 }
@@ -999,13 +1001,13 @@ sub _send_messages {
                         ## Handle 'hold'
                         if ($yaml->{hold}) {
                             my $hold = Koha::Holds->find($yaml->{hold});
-                            $m->update({status => 'failed', failure_code => "Hold with id $yaml->{hold} not found"}) && next unless $hold;
+                            $give_up->($m, "Hold with id $yaml->{hold} not found"), next unless $hold;
 
                             my $biblio = $hold->biblio;
-                            $m->update({status => 'failed', failure_code => "Bib for hold with id $yaml->{hold} not found"}) && next unless $biblio;
+                            $give_up->($m, "Bib for hold with id $yaml->{hold} not found"), next unless $biblio;
 
                             my $biblioitem = $biblio->biblioitem;
-                            $m->update({status => 'failed', failure_code => "Bib item for hold with id $yaml->{hold} not found"}) && next unless $biblioitem;
+                            $give_up->($m, "Bib item for hold with id $yaml->{hold} not found"), next unless $biblioitem;
 
                             $patron //= $hold->patron;
                             $data->{patron} //= $patron->unblessed;
@@ -1029,13 +1031,13 @@ sub _send_messages {
                         ## Handle 'old_hold'
                         if ($yaml->{old_hold}) {
                             my $hold = Koha::Old::Holds->find($yaml->{old_hold});
-                            $m->update({status => 'failed', failure_code => "Hold with id $yaml->{old_hold} not found"}) && next unless $hold;
+                            $give_up->($m, "Hold with id $yaml->{old_hold} not found"), next unless $hold;
 
                             my $biblio = Koha::Biblios->find($hold->biblionumber);
-                            $m->update({status => 'failed', failure_code => "Bib for old hold with id $yaml->{old_hold} not found"}) && next unless $biblio;
+                            $give_up->($m, "Bib for old hold with id $yaml->{old_hold} not found"), next unless $biblio;
 
                             my $biblioitem = $biblio->biblioitem;
-                            $m->update({status => 'failed', failure_code => "Bib for old hold with id $yaml->{old_hold} not found"}) && next unless $biblioitem;
+                            $give_up->($m, "Bib for old hold with id $yaml->{old_hold} not found"), next unless $biblioitem;
 
                             $patron //= $hold->patron;
                             $data->{patron} //= $patron->unblessed;
@@ -1122,7 +1124,7 @@ sub _send_messages {
                             if ($skip) {
                                 $m->status('deleted');
                                 $m->failure_code($OVERDUE_SKIPPED_FAILURE_CODE);
-                                $m->update();
+                                $m->update() unless $test_mode;
                                 next;
                             }
                         }
@@ -1146,12 +1148,12 @@ sub _send_messages {
                                 });
 
                                 if ($webhook_result->{success}) {
-                                    INFO("MESSAGE ${\($m->id)} sent to webhook successfully");
+                                    _log('INFO', "MESSAGE ${\($m->id)} sent to webhook successfully");
                                 } else {
                                     $webhook_success      = 0;
                                     $is_transient_failure = _is_transient_failure( $webhook_result->{status_code} );
                                     $is_cronjob && say "WEBHOOK - ERROR - Webhook request failed: $webhook_result->{status_line}";
-                                    ERROR("Webhook request failed for message ${\($m->id)}: $webhook_result->{status_line}");
+                                    _log('ERROR', "Webhook request failed for message ${\($m->id)}: $webhook_result->{status_line}");
                                 }
                             }
 
@@ -1165,45 +1167,32 @@ sub _send_messages {
                                 };
                                 $is_cronjob && say "WEBHOOK - MESSAGE DATA: " . Data::Dumper::Dumper($webhook_payload) if $verbose > 1;
                                 $results->{sent}++;
-                                INFO("MESSAGE ${\($m->id)} SENT");
+                                _log('INFO', "MESSAGE ${\($m->id)} SENT");
                                 $info->{results}->{sent}->{successful}++;
                             } elsif ($is_transient_failure) {
-                                # Held, not failed: a failed message can restrict the patron
                                 $m->update( { status => 'deleted', failure_code => $RETRY_FAILURE_CODE } );
-                                INFO("MESSAGE ${\($m->id)} held for the next run");
+                                _log('INFO', "MESSAGE ${\($m->id)} held for the next run");
                                 $results->{failed}++;
                                 $info->{results}->{sent}->{held}++;
                             } else {
-                                $m->update({status => 'failed', failure_code => 'WEBHOOK_FAILED'}) unless $test_mode;
-                                $results->{failed}++;
-                                $info->{results}->{sent}->{failed}++;
+                                $give_up->($m, 'WEBHOOK_FAILED');
                             }
                         } else {
-                            $m->update({status => 'failed', failure_code => 'NO DATA'}) unless $test_mode;
-                            $results->{failed}++;
-                            $info->{results}->{sent}->{failed}++;
-                            INFO("MESSAGE ${\($m->id)} FAILED");
+                            $give_up->($m, 'NO DATA');
+                            _log('INFO', "MESSAGE ${\($m->id)} FAILED");
                         }
                     } catch {
                         $is_cronjob && say "WEBHOOK - ERROR - Processing Message ${\( $m->id )} Failed - $_";
-                        ERROR("Processing Message ${\( $m->id )} Failed - $_");
-                        $m->status('failed');
-                        $m->failure_code("ERROR: $_");
-                        $m->update() unless $test_mode;
-                        $info->{results}->{sent}->{failed}++;
-                        $results->{failed}++;
+                        _log('ERROR', "Processing Message ${\( $m->id )} Failed - $_");
+                        $give_up->($m, "ERROR: $_");
                     };
             } catch {
                 $is_cronjob && say "WEBHOOK - ERROR - Processing Message ${\( $m->id )} Failed - $_";
-                ERROR("Processing Message ${\( $m->id )} Failed - $_");
-                $m->status('failed');
-                $m->failure_code("ERROR: $_");
-                $m->update() unless $test_mode;
-                $info->{results}->{sent}->{failed}++;
-                $results->{failed}++;
+                _log('ERROR', "Processing Message ${\( $m->id )} Failed - $_");
+                $give_up->($m, "ERROR: $_");
             };
 
-            INFO("FINISHED PROCESSING MESSAGE " . $m->id);
+            _log('INFO', "FINISHED PROCESSING MESSAGE " . $m->id);
         }
     }
 
@@ -1219,11 +1208,40 @@ sub _send_messages {
     if ($archive_dir) {
         write_file($realpath, $json);
         $is_cronjob && say "WEBHOOK - FILE WRITTEN TO $realpath";
-        INFO("WEBHOOK - FILE WRITTEN TO $realpath");
+        _log('INFO', "WEBHOOK - FILE WRITTEN TO $realpath");
     }
 
     logaction('WEBHOOK_NOTIFICATIONS', 'DONE', undef, undef, 'cron') if $is_cronjob;
     logaction('WEBHOOK_NOTIFICATIONS', 'MESSAGES_PROCESSED', undef, encode_json($info), 'cron') if $is_cronjob;
+}
+
+=head3 _open_run_log
+
+Opens the log file of a run. A log that cannot be opened does not stop the run:
+Koha would then send the raw templates itself.
+
+=cut
+
+sub _open_run_log {
+    my ($path) = @_;
+    open my $handle, '>>:encoding(UTF-8)', $path or do {
+        warn "Cannot open the webhook run log $path: $!";
+        return;
+    };
+    $handle->autoflush;
+    return $handle;
+}
+
+=head3 _log
+
+Writes C<$message> to the log of the current run.
+
+=cut
+
+sub _log {
+    my ( $level, $message ) = @_;
+    print {$run_log} strftime( '%Y/%m/%d %H:%M:%S', localtime ), " $level $message\n" if $run_log;
+    return;
 }
 
 =head3 _renew_claim
@@ -1244,14 +1262,15 @@ sub _renew_claim {
 =head3 _is_transient_failure
 
 Returns true when a webhook response with C<$status_code> is worth retrying:
-a server error, a timeout (LWP reports those as 500), or a rate limit.
+a server error, a timeout (LWP reports those as 500), a rate limit, or rejected
+credentials, which say nothing about the message itself.
 
 =cut
 
 sub _is_transient_failure {
     my ($status_code) = @_;
     $status_code //= 0;
-    return $status_code >= 500 || $status_code == 408 || $status_code == 429;
+    return $status_code >= 500 || any { $status_code == $_ } 401, 403, 408, 429;
 }
 
 =head3 _strip_pound_comments_and_continuations

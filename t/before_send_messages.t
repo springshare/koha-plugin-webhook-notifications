@@ -18,6 +18,7 @@ use Test::More;
 use Test::MockModule;
 use File::Slurp qw( read_file );
 use File::Temp  qw( tempdir );
+use Log::Log4perl;
 use Mojo::JSON  qw( decode_json );
 
 use C4::Context;
@@ -416,7 +417,7 @@ subtest 'messages held too long are given up' => sub {
     $schema->storage->txn_rollback;
 };
 
-subtest 'a webhook outage holds the message, a rejected message fails' => sub {
+subtest 'a webhook outage or rejected credentials hold the message' => sub {
     $schema->storage->txn_begin;
     my $plugin = create_plugin();
 
@@ -424,6 +425,8 @@ subtest 'a webhook outage holds the message, a rejected message fails' => sub {
         'server error'       => {success => 0, status_code => 503, status_line => '503 Service Unavailable'},
         'timeout'            => {success => 0, status_code => 500, status_line => '500 read timeout'},
         'rate limit'         => {success => 0, status_code => 429, status_line => '429 Too Many Requests'},
+        'expired token'      => {success => 0, status_code => 401, status_line => '401 Unauthorized'},
+        'rejected token'     => {success => 0, status_code => 403, status_line => '403 Forbidden'},
     );
     for my $case (sort keys %response_for) {
         my $message = queue();
@@ -439,12 +442,106 @@ subtest 'a webhook outage holds the message, a rejected message fails' => sub {
         is($message->status, 'sent', "$case: the next run sends it");
     }
 
-    my $rejected_message = queue();
-    $webhook_response = {success => 0, status_code => 400, status_line => '400 Bad Request'};
+    $schema->storage->txn_rollback;
+};
+
+subtest 'a message that cannot be sent never ends as failed, which can restrict the patron' => sub {
+    $schema->storage->txn_begin;
+    my $plugin     = create_plugin();
+    my $missing_id = 2_000_000_000;
+
+    my %case_for = (
+        'rejected by the webhook' => {
+            response     => {success => 0, status_code => 400, status_line => '400 Bad Request'},
+            failure_code => qr/^WEBHOOK_FAILED$/,
+        },
+        'hold is gone'     => {content => "hold: $missing_id",     failure_code => qr/^Hold with id $missing_id not found$/},
+        'old hold is gone' => {content => "old_hold: $missing_id", failure_code => qr/^Hold with id $missing_id not found$/},
+        'processing error' => {on_post => sub { die "broken\n" }, failure_code => qr/^ERROR: broken$/},
+    );
+    for my $case (sort keys %case_for) {
+        my ($content, $expected_code) = @{$case_for{$case}}{qw(content failure_code)};
+        my $message = queue({$content ? (content => "---\nwebhook: yes\n$content\n---\n") : ()});
+        ($webhook_response, $on_post) = @{$case_for{$case}}{qw(response on_post)};
+        run_hook($plugin);
+        $message->discard_changes;
+        is($message->status, 'deleted', "$case: deleted");
+        like($message->failure_code, $expected_code, "$case: and records why");
+    }
+    $schema->storage->txn_rollback;
+};
+
+subtest 'test mode does not change messages' => sub {
+    $schema->storage->txn_begin;
+    t::lib::Mocks::mock_config('webhook_test_mode', 1);
+    t::lib::Mocks::mock_preference('EmailFieldPrimary', 'email');
+    set_overdue_letter('WHTEST');
+    my $plugin               = create_plugin({skip_odue_if_other_if_sms_or_email => 1});
+    my $missing_hold_message = queue({content => "---\nwebhook: yes\nhold: 2000000000\n---\n"});
+    my $overdue_call_message = queue({message_transport_type => 'phone'});
+    Koha::Patrons->find($overdue_call_message->borrowernumber)->set({email => 'patron@example.com'})->store;
+
     run_hook($plugin);
-    $rejected_message->discard_changes;
-    is($rejected_message->status,       'failed',         'a rejected message fails');
-    is($rejected_message->failure_code, 'WEBHOOK_FAILED', 'with the webhook failure code');
+    is($missing_hold_message->discard_changes->status, 'pending', 'a message for a missing hold');
+    is($overdue_call_message->discard_changes->status, 'pending', 'a skipped overdue call');
+    t::lib::Mocks::mock_config('webhook_test_mode', undef);
+    $schema->storage->txn_rollback;
+};
+
+subtest 'a run log that cannot be opened does not stop the run' => sub {
+    $schema->storage->txn_begin;
+    my $plugin  = create_plugin();
+    my $message = queue();
+
+    my $open_run_log = $class->can('_open_run_log');
+    $plugin_mock->mock(_open_run_log => sub { $open_run_log->('/missing-directory/run.log') });
+    my @warnings;
+    {
+        local $SIG{__WARN__} = sub { push @warnings, @_ };
+        run_hook($plugin);
+    }
+    $plugin_mock->unmock('_open_run_log');
+    is($message->discard_changes->status, 'sent', 'sent');
+    ok((grep { /Cannot open the webhook run log/ } @warnings), 'with a warning');
+    $schema->storage->txn_rollback;
+};
+
+subtest 'the run log leaves the logging of the Koha process alone' => sub {
+    $schema->storage->txn_begin;
+    my $koha_log = tempdir(CLEANUP => 1) . '/koha.log';
+    Log::Log4perl->init(\<<"CONF");
+log4perl.logger.opac = WARN, OPAC
+log4perl.appender.OPAC = Log::Log4perl::Appender::File
+log4perl.appender.OPAC.filename = $koha_log
+log4perl.appender.OPAC.layout = SimpleLayout
+CONF
+    my $plugin  = create_plugin();
+    my $message = queue();
+
+    run_hook($plugin);
+    my $koha_logger = Log::Log4perl->get_logger('opac.Test');
+    $koha_logger->warn('after the hook');
+    $koha_logger->debug('below the level');
+
+    my ($run_log_file) = glob $plugin->retrieve_data('archive_dir') . '/*.log';
+    my $run_log = read_file($run_log_file);
+    is(read_file($koha_log), "WARN - after the hook\n", 'Koha still logs to its own file at its own level');
+    unlike($run_log, qr/after the hook|below the level/, 'and not to the run log');
+    like($run_log, qr/MESSAGE ${\ $message->message_id } SENT/, 'the run log has the run');
+    is((stat $run_log_file)[2] & 07777, 0600, 'and is private');
+    $schema->storage->txn_rollback;
+};
+
+subtest 'a library name with a slash does not stop the run' => sub {
+    $schema->storage->txn_begin;
+    t::lib::Mocks::mock_preference('LibraryName', 'North/South Library');
+    my $plugin  = create_plugin();
+    my $message = queue();
+
+    run_hook($plugin);
+    is($message->discard_changes->status, 'sent', 'sent');
+    my @files = glob $plugin->retrieve_data('archive_dir') . '/*-Notices-North_South_Library.*';
+    is(scalar @files, 2, 'the log and the archive are written');
     $schema->storage->txn_rollback;
 };
 

@@ -17,7 +17,7 @@
 
 use Modern::Perl;
 
-use Test::More tests => 3;
+use Test::More tests => 4;
 use Test::NoWarnings;
 use Test::Mojo;
 
@@ -108,6 +108,21 @@ subtest 'update_message_status() tests' => sub {
 
     $message->discard_changes;
     is( $message->status, 'sent', 'A user with edit_notices changes the status' );
+};
+
+subtest 'a failed delivery does not restrict the patron' => sub {
+    plan tests => 6;
+
+    my $message = _enqueue_message();
+    my $path    = "//$authorized_userid:$password\@/api/v1/contrib/webhook_notifications/message/" . $message->id . "/status";
+
+    $t->post_ok("$path?status=failed")->status_is(204);
+    $message->discard_changes;
+    is( $message->status,       'deleted',                 'Stored as deleted: failed can restrict the patron' );
+    is( $message->failure_code, 'WEBHOOK_DELIVERY_FAILED', 'The failure code records the failed delivery' );
+
+    $t->post_ok("$path?status=sent");
+    is( $message->discard_changes->failure_code, undef, 'A later sent status clears the failure code' );
 };
 
 subtest 'update_message_content() tests' => sub {

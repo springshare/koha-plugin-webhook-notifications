@@ -19,7 +19,7 @@
         {
           "name":"status",
           "in":"query",
-          "description":"Status of message, either 'sent' or 'failed'",
+          "description":"Status of message, either 'sent' or 'failed'. A failed message is stored as 'deleted' with a failure code, so the patron is not restricted",
           "required":true,
           "type":"string"
         },
