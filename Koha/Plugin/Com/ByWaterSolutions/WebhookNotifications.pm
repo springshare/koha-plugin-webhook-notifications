@@ -703,15 +703,88 @@ sub before_send_messages {
 
     # Logs and archives are readable by the Koha user only
     my $umask = umask 0077;
+    my $error;
     try {
         $self->_send_messages($params);
     } catch {
-        umask $umask;
-        die $_;
+        $error = $_;
     };
     umask $umask;
 
+    # Koha sends whatever is still pending as soon as this hook returns, even when it died
+    try {
+        _hold_pending_messages($params);
+    } catch {
+        warn "Cannot hold the pending webhook messages: $_";
+    };
+    die $error if defined $error;
+
     return;
+}
+
+=head3 _hold_pending_messages
+
+Holds the messages of this run that are still pending for the next run, or Koha
+would send their raw YAML itself: messages over the limit, messages queued while
+the run was sending, and all of them when the run died before claiming any.
+
+=cut
+
+sub _hold_pending_messages {
+    my ($params) = @_;
+
+    return if _is_webhook_skipped($params) || C4::Context->config('webhook_test_mode');
+    _hold_messages( Koha::Notice::Messages->search( { status => 'pending', %{ _build_message_filter($params) } } ) );
+    return;
+}
+
+=head3 _hold_messages
+
+Holds C<$messages> for the next run and returns how many there were.
+
+=cut
+
+sub _hold_messages {
+    my ($messages) = @_;
+    return $messages->update( { status => 'deleted', failure_code => $RETRY_FAILURE_CODE }, { no_triggers => 1 } ) + 0;
+}
+
+=head3 _is_webhook_skipped
+
+Returns true when Koha was asked to send the messages without the webhook.
+
+=cut
+
+sub _is_webhook_skipped {
+    my ($params) = @_;
+    return ref $params->{type} eq 'ARRAY' && any { $_ eq 'skip_webhook' } @{ $params->{type} };
+}
+
+=head3 _build_message_filter
+
+Returns the search conditions for the webhook messages Koha asked to send.
+C<where> is left out on purpose: it is how a library keeps webhook messages
+from Koha itself (see the README), so the plugin still has to send them.
+
+=cut
+
+sub _build_message_filter {
+    my ($params) = @_;
+
+    my $filter = { content => { -like => '%webhook: yes%' } };
+    for my $key (qw( message_id borrowernumber )) {
+        $filter->{$key} = $params->{$key} if $params->{$key};
+    }
+
+    # Koha accepts a list or a single value for each of these
+    my ( $types, $letter_codes, $excluded_letter_codes )
+        = map { [ grep { defined && length } ref $_ eq 'ARRAY' ? @$_ : $_ ] }
+        @{$params}{qw( type letter_code exclude_letter_code )};
+    $filter->{message_transport_type} = $types if @$types && $types->[0] ne 'webhook';
+    $filter->{letter_code} = { -not_in => $excluded_letter_codes } if @$excluded_letter_codes;
+    $filter->{letter_code} = $letter_codes                         if @$letter_codes;
+
+    return $filter;
 }
 
 =head3 _send_messages
@@ -727,7 +800,7 @@ sub _send_messages {
 
     logaction('WEBHOOK_NOTIFICATIONS', 'STARTED', undef, undef, 'cron') if $is_cronjob;
 
-    if (ref($params->{type}) eq 'ARRAY' && grep(/^skip_webhook$/, @{$params->{type}})) {
+    if (_is_webhook_skipped($params)) {
         logaction('WEBHOOK_NOTIFICATIONS', 'SKIPPED', undef, undef, 'cron') if $is_cronjob;
         return;
     }
@@ -811,34 +884,15 @@ sub _send_messages {
 
     # Pending messages, plus ones held for the next run and ones claimed by a run that died
     my $search_params = {
-        -or     => [ { status => 'pending' }, $held_message_condition, $stale_claim_condition ],
-        content => {-like => '%webhook: yes%'},
+        -or => [ { status => 'pending' }, $held_message_condition, $stale_claim_condition ],
+        %{ _build_message_filter($params) },
     };
-
-    my $message_id = $params->{message_id};
-    $search_params->{message_id} = $message_id if $message_id;
-
-    # 22.11.00, 22.05.8, 21.11.14 +, bug 27265
-    $search_params->{message_transport_type} = $params->{type}
-        if ref($params->{type}) eq 'ARRAY' && scalar @{$params->{type}} && $params->{type}->[0] ne 'webhook';
-
-    # Older versions of Koha
-    $search_params->{message_transport_type} = $params->{type}
-        if ref($params->{type}) eq q{} && $params->{type} && $params->{type} ne 'webhook';
-
-    # 22.11.00, 22.05.8, 21.11.14 +, bug 27265
-    $search_params->{letter_code} = $params->{letter_code}
-        if ref($params->{letter_code}) eq 'ARRAY' && scalar @{$params->{letter_code}};
-
-    # Older versions of Koha
-    $search_params->{letter_code} = $params->{letter_code}
-        if ref($params->{letter_code}) eq q{} && $params->{letter_code};
 
     $is_cronjob && say "WEBHOOK - SEARCH PARAMETERS: " . Data::Dumper::Dumper($search_params) if $verbose;
     INFO("SEARCH PARAMETERS: " . Data::Dumper::Dumper($search_params));
     $info->{search_params} = $search_params;
 
-    my $other_params = {};
+    my $other_params = { order_by => 'message_id' };
     $other_params->{rows} = $params->{limit} if $params->{limit};
     $is_cronjob && say "OTHER PARAMETERS: " . Data::Dumper::Dumper($other_params);
     INFO("OTHER PARAMETERS: " . Data::Dumper::Dumper($other_params));
@@ -872,10 +926,7 @@ sub _send_messages {
 
     if ($oauth_error) {
         # Held rather than left pending, or Koha would send the raw templates itself
-        my $held_count = @message_ids
-            ? $unclaimed_messages->update(
-                { status => 'deleted', failure_code => $RETRY_FAILURE_CODE }, { no_triggers => 1 } ) + 0
-            : 0;
+        my $held_count = @message_ids ? _hold_messages($unclaimed_messages) : 0;
         my $held_log = "Failed to get OAuth token, $held_count messages held for the next run: $oauth_error";
         $is_cronjob && say "WEBHOOK - ERROR - $held_log";
         ERROR($held_log);

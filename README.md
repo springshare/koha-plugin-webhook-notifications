@@ -40,6 +40,18 @@ Set the OAuth2 credentials in the plugin's configuration page. Both URLs must us
 | `webhook_test_mode` | Set to `1` to generate JSON without sending or updating message status | Not set |
 | `webhook_verbose` | Set to `1` for verbose logging output | Not set |
 
+### Cron job
+
+Run `process_message_queue.pl` with a `--where` that keeps webhook notices from Koha itself:
+
+```
+process_message_queue.pl --where "content NOT LIKE '%webhook: yes%'"
+```
+
+The plugin ignores `--where`, so it still sends them, and the cron job never sends their raw YAML to a patron. This matters most in test mode, which leaves the notices pending. `--type`, `--code`, `--exclude-code` and `--limit` apply to the plugin as usual.
+
+Without it, Koha sends whatever is still pending when the plugin returns, so the plugin holds the messages it did not take (over `--limit`, queued while it was sending, or after an error) as `WEBHOOK_RETRY` for the next run.
+
 ### Plugin Configuration (Admin UI)
 
 Additional settings are available in the Koha plugin configuration:

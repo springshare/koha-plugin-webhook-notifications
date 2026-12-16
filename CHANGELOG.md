@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Messages queued more than 5 days ago are no longer retried (`WEBHOOK_EXPIRED`).
 
 ### Fixed
+- Messages a run did not take are held for the next run, so Koha does not send their raw YAML.
+- `--exclude-code`, and a send for one patron, apply to the plugin.
+- `--limit` takes the oldest messages first.
 - Two runs, or a run longer than an hour, no longer send the same message twice.
 - Install and upgrade on Koha main, which reloads the plugin package.
 - Messages held for the next run when the token request fails; stale claims retried after an hour.

@@ -336,6 +336,106 @@ subtest 'overdue phone notices are skipped for patrons with another channel' => 
     $schema->storage->txn_rollback;
 };
 
+subtest 'a run that dies before claiming holds the messages, so Koha does not send the raw YAML' => sub {
+    $schema->storage->txn_begin;
+    my $plugin        = create_plugin();
+    my $message       = queue();
+    my $other_message = queue({content => 'A notice without webhook YAML'});
+
+    $plugin_mock->mock(_make_archive_dir => sub { die "disk full\n" });
+    eval { run_hook($plugin) };
+    is($@, "disk full\n", 'the error is passed on');
+    $plugin_mock->unmock('_make_archive_dir');
+    $_->discard_changes for $message, $other_message;
+    is($message->status,       'deleted',           'not left for Koha to send');
+    is($message->failure_code, $RETRY_FAILURE_CODE, 'held for the next run');
+    is($other_message->status, 'pending',           'a message that is not for the webhook is left to Koha');
+
+    run_hook($plugin);
+    is($message->discard_changes->status, 'sent', 'the next run sends it');
+    $schema->storage->txn_rollback;
+};
+
+subtest 'a message queued while a run is sending is held' => sub {
+    $schema->storage->txn_begin;
+    my $plugin = create_plugin();
+    queue();
+
+    my $late_message;
+    $on_post = sub { $late_message //= queue() };
+    run_hook($plugin);
+    $late_message->discard_changes;
+    is($late_message->status,       'deleted',           'not left for Koha to send');
+    is($late_message->failure_code, $RETRY_FAILURE_CODE, 'held for the next run');
+    $schema->storage->txn_rollback;
+};
+
+subtest 'messages over the limit are held, oldest sent first' => sub {
+    $schema->storage->txn_begin;
+    my $plugin   = create_plugin();
+    my @messages = map { queue() } 1 .. 3;
+
+    $plugin->before_send_messages({letter_code => ['WHTEST'], limit => 2});
+    $_->discard_changes for @messages;
+    is_deeply([map { $_->status } @messages], [qw( sent sent deleted )], 'the limit is kept');
+    is($messages[2]->failure_code, $RETRY_FAILURE_CODE, 'the rest is held for the next run');
+    $schema->storage->txn_rollback;
+};
+
+subtest 'only the messages Koha asked to send are sent or held' => sub {
+    my %params_for = (
+        'letter code'          => sub { {letter_code         => [$_[0]->letter_code]} },
+        'single letter code'   => sub { {letter_code         => $_[0]->letter_code} },
+        'excluded letter code' => sub { {exclude_letter_code => [$_[1]->letter_code]} },
+        'transport type'       => sub { {type                => [$_[0]->message_transport_type]} },
+        'patron'               => sub { {borrowernumber      => $_[0]->borrowernumber} },
+        'message'              => sub { {message_id          => $_[0]->message_id} },
+    );
+    for my $case (sort keys %params_for) {
+        $schema->storage->txn_begin;
+        my $plugin            = create_plugin();
+        my $requested_message = queue();
+        my $other_message     = queue({letter_code => 'WHHOLD', message_transport_type => 'sms'});
+
+        $plugin->before_send_messages($params_for{$case}->($requested_message, $other_message));
+        is($requested_message->discard_changes->status, 'sent',    "$case: the requested message is sent");
+        is($other_message->discard_changes->status,     'pending', "$case: another message is left alone");
+        $schema->storage->txn_rollback;
+    }
+};
+
+subtest 'nothing is held when the webhook is skipped' => sub {
+    $schema->storage->txn_begin;
+    my $plugin  = create_plugin();
+    my $message = queue();
+
+    $plugin->before_send_messages({type => ['email', 'skip_webhook']});
+    is($message->discard_changes->status, 'pending', 'still pending');
+    $schema->storage->txn_rollback;
+};
+
+subtest 'nothing is held in test mode' => sub {
+    $schema->storage->txn_begin;
+    t::lib::Mocks::mock_config('webhook_test_mode', 1);
+    my $plugin  = create_plugin();
+    my $message = queue();
+
+    run_hook($plugin);
+    t::lib::Mocks::mock_config('webhook_test_mode', undef);
+    is($message->discard_changes->status, 'pending', 'still pending');
+    $schema->storage->txn_rollback;
+};
+
+subtest 'a --where that keeps webhook messages from Koha does not keep them from the plugin' => sub {
+    $schema->storage->txn_begin;
+    my $plugin  = create_plugin();
+    my $message = queue();
+
+    $plugin->before_send_messages({letter_code => ['WHTEST'], where => "content NOT LIKE '%webhook: yes%'"});
+    is($message->discard_changes->status, 'sent', 'sent');
+    $schema->storage->txn_rollback;
+};
+
 subtest 'cleanup deletes only old plugin files' => sub {
     $schema->storage->txn_begin;
     my $plugin      = create_plugin();
