@@ -5,6 +5,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [1.0.13] - 2026-12-17
+### Fixed
+- Messages a run did not take are held for the next run, so Koha does not send their raw YAML.
+- `--exclude-code`, and a send for one patron, apply to the plugin.
+- `--limit` takes the oldest messages first.
+
+## [1.0.12] - 2026-12-17
+### Changed
+- Rejected webhook credentials hold the message for the next run.
+- Unsendable and API-reported failed messages end as `deleted` with a failure code.
+
+### Fixed
+- Run log no longer replaces Koha's own logging in web workers.
+- A `/` in the library name no longer stops every run.
+- Test mode no longer changes messages.
+
+## [1.0.11] - 2026-12-16
 ### Security
 - Inbound API routes require a logged in user with the `edit_notices` permission.
 - Configuration form posts with a CSRF token; a GET no longer saves settings.
@@ -18,19 +36,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Skip-overdue-calls option skips only overdue calls, not every phone notice.
-- Webhook outages, rate limits and rejected credentials hold the message for the next run.
-- Unsendable and API-reported failed messages end as `deleted` with a failure code.
+- Webhook server errors, timeouts and rate limits hold the message for the next run instead of failing it.
 - Messages queued more than 5 days ago are no longer retried (`WEBHOOK_EXPIRED`).
 
 ### Fixed
-- Messages a run did not take are held for the next run, so Koha does not send their raw YAML.
-- `--exclude-code`, and a send for one patron, apply to the plugin.
-- `--limit` takes the oldest messages first.
 - Two runs, or a run longer than an hour, no longer send the same message twice.
 - Install and upgrade on Koha main, which reloads the plugin package.
-- Run log no longer replaces Koha's own logging in web workers.
-- A `/` in the library name no longer stops every run.
-- Test mode no longer changes messages.
 - Messages held for the next run when the token request fails; stale claims retried after an hour.
 - Undecryptable credentials no longer crash the configuration page.
 - Configuration page shows validation errors and saves nothing when they fail.
