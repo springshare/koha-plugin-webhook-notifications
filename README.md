@@ -52,6 +52,8 @@ The plugin ignores `--where`, so it still sends them, and the cron job never sen
 
 Without it, Koha sends whatever is still pending when the plugin returns, so the plugin holds the messages it did not take (over `--limit`, queued while it was sending, or after an error) as `WEBHOOK_RETRY` for the next run.
 
+Only the cron job sends to the webhook. Koha also sends some messages straight from the staff interface and OPAC as they are queued, such as password resets. The plugin holds a webhook notice queued that way as `WEBHOOK_RETRY`, and the next cron run sends it.
+
 ### Plugin Configuration (Admin UI)
 
 Additional settings are available in the Koha plugin configuration:

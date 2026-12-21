@@ -34,6 +34,9 @@ use t::lib::TestBuilder;
 my $class  = 'Koha::Plugin::Com::ByWaterSolutions::WebhookNotifications';
 my $schema = Koha::Database->new->schema;
 
+# Only the cron job sends to the webhook
+$0 = 'process_message_queue.pl';
+
 # A rolled-back preference must not survive in memcached
 C4::Context->disable_syspref_cache;
 my $builder = t::lib::TestBuilder->new;
@@ -514,6 +517,57 @@ subtest 'messages held too long are given up' => sub {
     is($old_stranded->failure_code, $EXPIRED_FAILURE_CODE, 'an old stranded message is given up too');
     is($recent_held->status,        'sent',                'a recent held message is sent');
     is(scalar @posted_payloads,     1,                     'only the recent message is posted');
+    $schema->storage->txn_rollback;
+};
+
+subtest 'a message Koha sends from a web worker is held for the cron job' => sub {
+    $schema->storage->txn_begin;
+    my $plugin        = create_plugin();
+    my $message       = queue();
+    my $other_message = queue();
+    my $token_requests = 0;
+    $plugin_mock->mock(get_oauth_token => sub { $token_requests++; 'token' });
+
+    {
+        local $0 = 'opac-password-recovery.pl';
+        $plugin->before_send_messages({message_id => $message->message_id});
+    }
+    $message->discard_changes;
+    is($message->status,                        'deleted',           'the message is not left for Koha to send');
+    is($message->failure_code,                  $RETRY_FAILURE_CODE, 'and is held for the next run');
+    is($other_message->discard_changes->status, 'pending',           'another message is left alone');
+    is(scalar @posted_payloads,                 0,                   'nothing is posted');
+    is($token_requests,                         0,                   'no token is requested');
+
+    run_hook($plugin);
+    is($message->discard_changes->status, 'sent', 'the cron job sends it');
+    $plugin_mock->mock(get_oauth_token => sub { die $token_error if $token_error; 'token' });
+    $schema->storage->txn_rollback;
+};
+
+subtest 'a run with nothing to send does not request a token' => sub {
+    $schema->storage->txn_begin;
+    my $plugin         = create_plugin();
+    my $token_requests = 0;
+    $plugin_mock->mock(get_oauth_token => sub { $token_requests++; 'token' });
+
+    $plugin->before_send_messages({letter_code => ['WHNONE']});
+    is($token_requests, 0, 'no token is requested');
+    $plugin_mock->mock(get_oauth_token => sub { die $token_error if $token_error; 'token' });
+    $schema->storage->txn_rollback;
+};
+
+subtest 'only the messages Koha asked to send are given up' => sub {
+    $schema->storage->txn_begin;
+    my $plugin            = create_plugin();
+    my $max_days          = $Koha::Plugin::Com::ByWaterSolutions::WebhookNotifications::MAX_RETRY_DAYS;
+    my $too_old           = "NOW() - INTERVAL " . ($max_days + 1) . " DAY";
+    my $old_held          = queue({status => 'deleted', failure_code => $RETRY_FAILURE_CODE, time_queued => $too_old});
+    my $requested_message = queue();
+
+    $plugin->before_send_messages({message_id => $requested_message->message_id});
+    is($requested_message->discard_changes->status, 'sent', 'the requested message is sent');
+    is($old_held->discard_changes->failure_code, $RETRY_FAILURE_CODE, 'an old held message outside the request is left alone');
     $schema->storage->txn_rollback;
 };
 
