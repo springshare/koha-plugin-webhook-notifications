@@ -143,7 +143,6 @@ sub configure {
 
     $self->store_data({
         archive_dir                        => scalar $cgi->param('archive_dir'),
-        payload_format                     => scalar $cgi->param('payload_format'),
         skip_odue_if_other_if_sms_or_email => scalar $cgi->param('skip_odue_if_other_if_sms_or_email'),
     });
 
@@ -196,7 +195,6 @@ sub _show_configuration {
     my $template = $self->get_template({file => 'configure.tt'});
     $template->param(
         archive_dir                        => $self->retrieve_data('archive_dir') || $default_archive_dir,
-        payload_format                     => $self->retrieve_data('payload_format') || 'full',
         skip_odue_if_other_if_sms_or_email => $self->retrieve_data('skip_odue_if_other_if_sms_or_email'),
         has_oauth_credentials              => $self->has_oauth_credentials(),
         has_encrypted_credentials          => $has_syspref,
@@ -286,6 +284,10 @@ sub upgrade {
 
     chmod $ARCHIVE_DIR_MODE, $default_archive_dir if -d $default_archive_dir;
     $self->_strip_old_archives;
+
+    # The payload format setting is gone; a downgrade must not find Minimal still saved
+    C4::Context->dbh->do( q{DELETE FROM plugin_data WHERE plugin_class = ? AND plugin_key = 'payload_format'},
+        undef, $self->{class} );
 
     return 1;
 }
@@ -812,16 +814,14 @@ sub _send_messages {
 
     my $archive_dir = $self->retrieve_data('archive_dir') || $default_archive_dir;
     my $realpath    = "$archive_dir/$filename";
-    my $payload_format = $self->retrieve_data('payload_format') || 'full';
 
     my $info = {
-        archive_dir    => $archive_dir,
-        test_mode      => $test_mode,
-        library_name   => $library_name,
-        timestamp      => $ts,
-        filename       => $filename,
-        filepath       => $realpath,
-        payload_format => $payload_format,
+        archive_dir  => $archive_dir,
+        test_mode    => $test_mode,
+        library_name => $library_name,
+        timestamp    => $ts,
+        filename     => $filename,
+        filepath     => $realpath,
     };
 
     _make_archive_dir($archive_dir);
@@ -1181,13 +1181,7 @@ sub _send_messages {
                         }
 
                         if (keys %$data) {
-                            # Prepare payload based on format setting
-                            my $webhook_payload;
-                            if ($payload_format eq 'minimal') {
-                                $webhook_payload = $self->build_minimal_payload($data, $yaml);
-                            } else {
-                                $webhook_payload = _filter_payload_fields($data);
-                            }
+                            my $webhook_payload = _filter_payload_fields($data);
 
                             # Send to webhook (unless test mode)
                             my $webhook_success = 1;
@@ -1252,7 +1246,7 @@ sub _send_messages {
     my $json        = encode_json({
         json_structure_version => '4',
         webhook_plugin_version => $v,
-        payload_format         => $payload_format,
+        payload_format         => 'full',
         messages               => \@message_data,
     });
 
@@ -1515,50 +1509,6 @@ sub _filter_fields {
     my ( $row, $fields ) = @_;
     return unless ref $row eq 'HASH';
     return { map { exists $row->{$_} ? ( $_ => $row->{$_} ) : () } @$fields };
-}
-
-=head3 build_minimal_payload
-
-Builds a minimal payload with just IDs and notice type.
-
-=cut
-
-sub build_minimal_payload {
-    my ($self, $data, $yaml) = @_;
-
-    my $payload = {
-        notice_type    => $data->{message}->{letter_code},
-        transport_type => $data->{message}->{message_transport_type},
-        message_id     => $data->{message}->{message_id},
-    };
-
-    # Add relevant IDs based on what's available
-    $payload->{patron_id}  = $data->{patron}->{borrowernumber} if $data->{patron};
-    $payload->{library_id} = $data->{library}->{branchcode}    if $data->{library};
-
-    # Add hold ID if present
-    if ($data->{holds} && @{$data->{holds}}) {
-        if (scalar @{$data->{holds}} == 1) {
-            $payload->{hold_id} = $data->{holds}->[0]->{hold}->{reserve_id};
-        } else {
-            $payload->{hold_ids} = [map { $_->{hold}->{reserve_id} } @{$data->{holds}}];
-        }
-    }
-
-    # Add checkout ID if present
-    if ($data->{checkouts} && @{$data->{checkouts}}) {
-        if (scalar @{$data->{checkouts}} == 1) {
-            $payload->{checkout_id} = $data->{checkouts}->[0]->{checkout}->{issue_id};
-        } else {
-            $payload->{checkout_ids} = [map { $_->{checkout}->{issue_id} } @{$data->{checkouts}}];
-        }
-    }
-
-    # Add item ID if present
-    $payload->{item_id}   = $data->{item}->{itemnumber}   if $data->{item};
-    $payload->{biblio_id} = $data->{biblio}->{biblionumber} if $data->{biblio};
-
-    return $payload;
 }
 
 sub api_routes {

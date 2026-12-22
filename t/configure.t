@@ -64,26 +64,34 @@ sub mock_koha_conf_credentials {
 sub start_test {
     $schema->storage->txn_begin;
     C4::Context->set_preference($credentials_preference, '');
-    $class->new->store_data({payload_format => 'full'});
+    $class->new->store_data({skip_odue_if_other_if_sms_or_email => 0});
 }
 
-sub get_stored_payload_format { $class->new->retrieve_data('payload_format') }
+sub get_stored_skip_odue { $class->new->retrieve_data('skip_odue_if_other_if_sms_or_email') }
 
 subtest 'a POST with op=cud-save stores the settings' => sub {
     start_test();
-    submit_configure(POST => {op => 'cud-save', payload_format => 'minimal'});
-    is(get_stored_payload_format(), 'minimal');
+    submit_configure(POST => {op => 'cud-save', skip_odue_if_other_if_sms_or_email => 1});
+    is(get_stored_skip_odue(), 1);
     $schema->storage->txn_rollback;
 };
 
 subtest 'a GET never stores the settings' => sub {
     start_test();
-    submit_configure(GET => {save => 1, payload_format => 'minimal'});
-    is(get_stored_payload_format(), 'full', 'legacy save=1 is ignored');
+    submit_configure(GET => {save => 1, skip_odue_if_other_if_sms_or_email => 1});
+    is(get_stored_skip_odue(), 0, 'legacy save=1 is ignored');
 
     # C4::Auth also refuses cud- ops over GET
-    eval { submit_configure(GET => {op => 'cud-save', payload_format => 'minimal'}) };
-    is(get_stored_payload_format(), 'full', 'cud-save over GET is ignored');
+    eval { submit_configure(GET => {op => 'cud-save', skip_odue_if_other_if_sms_or_email => 1}) };
+    is(get_stored_skip_odue(), 0, 'cud-save over GET is ignored');
+    $schema->storage->txn_rollback;
+};
+
+subtest 'the payload format is not configurable' => sub {
+    start_test();
+    unlike(submit_configure('GET'), qr/payload_format/, 'the form has no payload format field');
+    submit_configure(POST => {op => 'cud-save', payload_format => 'minimal'});
+    is($class->new->retrieve_data('payload_format'), undef, 'a submitted payload format is not stored');
     $schema->storage->txn_rollback;
 };
 
@@ -99,12 +107,12 @@ subtest 'saving validates the credentials before storing anything' => sub {
 
     like(
         submit_configure(
-            POST => {op => 'cud-save', payload_format => 'minimal', auth_url => $CREDENTIALS{auth_url}}
+            POST => {op => 'cud-save', skip_odue_if_other_if_sms_or_email => 1, auth_url => $CREDENTIALS{auth_url}}
         ),
         qr/All OAuth2 credential fields are required/,
         'partial credentials show the error'
     );
-    is(get_stored_payload_format(), 'full', 'and the other settings are not stored');
+    is(get_stored_skip_odue(), 0, 'and the other settings are not stored');
 
     for my $field (qw(auth_url notice_url)) {
         like(
