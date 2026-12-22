@@ -5,7 +5,6 @@ This plugin enables Koha to forward message/notice data to a webhook endpoint fo
 ## Features
 
 - OAuth2 authentication (client credentials flow)
-- Configurable payload format (full enriched data or minimal IDs)
 - Support for all Koha notice types
 - Optional inbound API for asynchronous webhook workflows
 - Archive/logging for debugging
@@ -56,7 +55,6 @@ Without it, Koha sends whatever is still pending when the plugin returns, so the
 
 Additional settings are available in the Koha plugin configuration:
 
-- **Payload Format**: Choose between full enriched data or minimal IDs only
 - **Archive Directory**: Override the default archive path
 - **Skip Overdue Calls**: Option to skip phone calls for overdues if patron has email/SMS
 
@@ -76,25 +74,9 @@ The plugin uses OAuth2 client credentials flow:
 2. Token is used in `Authorization: Bearer <token>` header for notice requests
 3. Notices are POSTed to the webhook endpoint with optional `customer-id` header
 
-## Payload Formats
-
-### Full Format (default)
+## Payload
 
 Sends the related patron, checkout, hold, item, bibliographic and library rows, limited to the fields a notice needs (see `%PAYLOAD_FIELDS` in the plugin). Patron rows carry identity and contact fields only: no date of birth, address, notes or login data.
-
-### Minimal Format
-
-Sends only identifiers, useful when the receiving service will fetch details itself:
-
-```json
-{
-    "notice_type": "HOLD",
-    "transport_type": "email",
-    "message_id": 12345,
-    "patron_id": 67890,
-    "hold_id": 1053025
-}
-```
 
 ## Notice Templates
 
