@@ -93,19 +93,6 @@
       </fieldset>
 
       <fieldset>
-        <legend>Payload Settings</legend>
-
-        <div class="form-group">
-          <label for="payload_format">Payload Format</label>
-          <select name="payload_format" id="payload_format" class="form-control">
-            <option value="full" [% IF payload_format == 'full' %]selected="selected"[% END %]>Full (enriched data with patron, item, biblio details)</option>
-            <option value="minimal" [% IF payload_format == 'minimal' %]selected="selected"[% END %]>Minimal (IDs only - patron_id, hold_id, etc.)</option>
-          </select>
-          <p class="help-block">Choose whether to send full enriched data or just identifiers to the webhook.</p>
-        </div>
-      </fieldset>
-
-      <fieldset>
         <legend>Archive Settings</legend>
 
         <div class="form-group">

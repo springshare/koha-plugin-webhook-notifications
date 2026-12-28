@@ -53,8 +53,7 @@ sub create_plugin {
     my ($settings) = @_;
     ($token_error, $on_post, $webhook_response, @posted_payloads) = ();
     my $plugin = $class->new;
-    $plugin->store_data(
-        {archive_dir => tempdir(CLEANUP => 1) . '/archive', payload_format => 'full', %{$settings // {}}});
+    $plugin->store_data({archive_dir => tempdir(CLEANUP => 1) . '/archive', %{$settings // {}}});
     return $plugin;
 }
 
@@ -231,6 +230,31 @@ subtest 'the full payload sends only allow-listed fields' => sub {
     is($row->{item}->{barcode},        $checkout->item->barcode,      'item barcode is sent');
     is($row->{checkout}->{issue_id},   $checkout->issue_id,           'checkout id is sent');
     is($row->{biblio}->{biblionumber}, $checkout->item->biblionumber, 'biblio id is sent');
+    $schema->storage->txn_rollback;
+};
+
+subtest 'a stored minimal payload format still sends the full payload' => sub {
+    $schema->storage->txn_begin;
+    my $plugin  = create_plugin({payload_format => 'minimal'});
+    my $message = queue();
+
+    run_hook($plugin);
+    my ($payload) = @posted_payloads;
+    is($payload->{message}->{message_id},    $message->message_id,     'message row is sent');
+    is($payload->{patron}->{borrowernumber}, $message->borrowernumber, 'patron row is sent');
+    ok(!exists $payload->{notice_type}, 'not the minimal format');
+    my ($archive) = glob $plugin->retrieve_data('archive_dir') . '/*-Notices-*.json';
+    is(decode_json(read_file($archive))->{payload_format}, 'full', 'and the archive says so');
+    $schema->storage->txn_rollback;
+};
+
+subtest 'upgrade deletes the stored payload format' => sub {
+    $schema->storage->txn_begin;
+    my $plugin = create_plugin({payload_format => 'minimal'});
+
+    local $Koha::Plugin::Com::ByWaterSolutions::WebhookNotifications::default_archive_dir = tempdir(CLEANUP => 1);
+    $plugin->upgrade;
+    is($plugin->retrieve_data('payload_format'), undef, 'so a downgrade does not bring back the minimal format');
     $schema->storage->txn_rollback;
 };
 
