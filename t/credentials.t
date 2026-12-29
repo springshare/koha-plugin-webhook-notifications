@@ -73,6 +73,47 @@ subtest 'a failed token request does not leak the response body' => sub {
     $schema->storage->txn_rollback;
 };
 
+subtest 'the token is reused until it expires or is rejected' => sub {
+    $schema->storage->txn_begin;
+
+    # The token cache outlives the test, so each run needs credentials of its own
+    my $client_id = "client-$$-" . time;
+    my ($token_requests, $token_response, $webhook_status) = (0);
+    my $ua_mock = Test::MockModule->new('LWP::UserAgent');
+    $ua_mock->mock(
+        post => sub {
+            return HTTP::Response->new($webhook_status, 'Status') if $_[1] =~ /notice/;
+            $token_requests++;
+            return HTTP::Response->new(200, 'OK', [], encode_json($token_response));
+        }
+    );
+
+    store_credentials({client_id => "$client_id-short"});
+    $token_response = {access_token => 'short', expires_in => 30};
+    $class->new->get_oauth_token for 1 .. 2;
+    is($token_requests, 2, 'a token about to expire is not kept');
+
+    store_credentials({client_id => $client_id});
+    $token_response = {access_token => 'first', expires_in => 3600};
+    is($class->new->get_oauth_token, 'first', 'token is returned');
+    $token_response = {access_token => 'second', expires_in => 3600};
+    is($class->new->get_oauth_token, 'first', 'and reused by the next run');
+    is($token_requests,              3,       'without another request');
+
+    $webhook_status = 200;
+    $class->new->send_to_webhook({token => 'first', payload => {}});
+    is($class->new->get_oauth_token, 'first', 'still reused after an accepted post');
+
+    $webhook_status = 401;
+    $class->new->send_to_webhook({token => 'first', payload => {}});
+    is($class->new->get_oauth_token, 'second', 'a new token is requested after the webhook rejects it');
+
+    store_credentials({client_id => "$client_id-other"});
+    $token_response = {access_token => 'third', expires_in => 3600};
+    is($class->new->get_oauth_token, 'third', 'other credentials do not reuse the token');
+    $schema->storage->txn_rollback;
+};
+
 subtest 'nothing is sent to an http:// URL' => sub {
     $schema->storage->txn_begin;
     my $posts   = 0;
